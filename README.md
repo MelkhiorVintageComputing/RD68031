@@ -17,9 +17,26 @@ over the MC68020 is the work of this repository:
 
 ## Status
 
-**M0: scaffolding.** The RTL is still RD68021's MC68020, renamed. It passes the same
-gate it did there. The milestones that turn it into an MC68030 are listed in
-`doc/plan.md`, and the state of each oracle is in `doc/oracles.md`.
+**Milestones M0–M15 are done:** the core is an MC68030. It has the MC68030's bus
+(asynchronous, synchronous and burst cycles), its exceptions and stack frames, both
+caches, the paged MMU and the coprocessor interface. Each was written from the manual
+and checked against the oracles below. What it runs:
+
+- **Linux 7.2** boots to the shell on rd-virt, in lockstep with the WinUAE core:
+  87.7 M instructions, every register and every write compared, with no divergence.
+  This holds with the caches and MMU on, and with the caches off.
+- **The Sun-3/80 in MAME**, with [RD68884](https://github.com/MelkhiorVintageComputing/RD68884)
+  as its MC68881:
+  - Sun's boot PROM reaches the monitor, with the console byte for byte the same as
+    MAME's m68030;
+  - **NetBSD/sun3x 10.2** and **SunOS 4.1.1** boot to multi-user, and every command
+    typed after login answers as on MAME's m68030.
+- **FPGA:** Artix-7, 14,327 LUTs at 29.6 MHz; Cyclone V, 12,884 ALMs at 31.8 MHz;
+  MAX 10, 30,361 LEs at 25.7 MHz (`doc/size-and-speed.md`).
+
+Each defect found along the way is in `doc/bugs-found.md`. Each place where the core
+follows the manual rather than the part is in `doc/divergences.md`. The milestones are
+in `doc/plan.md`, and the state of each oracle is in `doc/oracles.md`.
 
 ## Goals
 
