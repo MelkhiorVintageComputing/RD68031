@@ -9,8 +9,8 @@ in the READMEs of `Inputs/doc/MC68030_Doc_More_Readable/`. This file is for plac
 the manual's own *content* contradicts itself.
 
 *Started fresh at M0. The entries for the MC68020 design this one was forked from are
-in RD68021's `doc/manual-contradictions.md`; they still describe the parts of `rtl/` not yet
-reworked, and are not repeated here.*
+in RD68021's `doc/manual-contradictions.md`, and are not repeated here. They were written against
+RD68021's MC68020; every part of `rtl/` has been reworked for the MC68030 since (M1–M12).*
 
 ---
 

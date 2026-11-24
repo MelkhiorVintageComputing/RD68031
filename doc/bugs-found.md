@@ -5,8 +5,8 @@ returns. Kept because the *way* each one was found is the useful part — a defe
 found by one thing would usually have survived all the others.
 
 *Started fresh at M0. The entries for the MC68020 design this one was forked from are
-in RD68021's `doc/bugs-found.md`; they still describe the parts of `rtl/` not yet
-reworked, and are not repeated here.*
+in RD68021's `doc/bugs-found.md`, and are not repeated here. They were written against
+RD68021's MC68020; every part of `rtl/` has been reworked for the MC68030 since (M1–M12).*
 
 ---
 

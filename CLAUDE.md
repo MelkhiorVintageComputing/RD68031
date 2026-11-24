@@ -2,9 +2,11 @@
 
 A from-scratch SystemVerilog implementation of the Motorola MC68030, targeting FPGA
 (short-term priority) and ASIC. It is the successor of RD68021 (an MC68020,
-`../RD68021`), whose RTL, tools and process it was forked from at M0 — so until the
-milestones below replace them, the RTL in `rtl/` is still an MC68020 and many
-documents in `doc/` still describe that design. Each such document says so at its top.
+`../RD68021`), whose RTL, tools and process it was forked from at M0. Every part of
+`rtl/` has since been reworked into the MC68030 (M1–M12), and checked against the
+oracles and real software (M13–M14); `doc/plan.md` has each milestone's status.
+Some comments and documents still cite the MC68020's manual, where a part kept the
+MC68020's behaviour: they say `UM20` (below).
 
 ## Goals
 

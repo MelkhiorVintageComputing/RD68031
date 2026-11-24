@@ -5,8 +5,8 @@ how it is checked. Cycle-count differences live in `doc/timing-divergences.md`;
 this file is for behaviour.
 
 *Started fresh at M0. The entries for the MC68020 design this one was forked from are
-in RD68021's `doc/divergences.md`; they still describe the parts of `rtl/` not yet
-reworked, and are not repeated here.*
+in RD68021's `doc/divergences.md`, and are not repeated here. They were written against
+RD68021's MC68020; every part of `rtl/` has been reworked for the MC68030 since (M1–M12).*
 
 ---
 
