@@ -36,7 +36,9 @@
 #include "cpu_rtl.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include "Vrd68031_top.h"
 #include "Vrd68031_top___024root.h"
@@ -50,6 +52,7 @@
 #define SEQ(x) top->rootp->rd68031_top__DOT__u_seq__DOT__##x
 #define MMU(x) top->rootp->rd68031_top__DOT__u_mmu__DOT__##x
 #define IFU(x) top->rootp->rd68031_top__DOT__u_ifu__DOT__##x
+#define TOP(x) top->rootp->rd68031_top__DOT__##x
 
 struct RtlModel {
   VerilatedContext ctx;
@@ -71,6 +74,48 @@ struct RtlModel {
   unsigned scnt = 0, beat_cnt = 0, beat_d = 0;
   bool in_burst = false, sterm_taken = false, wrote = false;
   uint32_t io_val = 0, last_d = 0;
+  // Where the clocks go (sim/models/rd68031_perf.sv, the same classes; RD68032's
+  // X1, doc/rd68032.md): with RDVIRT_PERF set, one PERF line at the end, and
+  // with RDVIRT_PERFMAP=<file> the classes per micro-address.
+  bool perf = false;
+  uint64_t p_idle = 0, p_ret = 0, p_div = 0, p_bus = 0, p_st = 0, p_int = 0,
+           p_busy = 0, p_ins = 0;
+  std::vector<uint64_t> p_map;   // 4096 x {retire, div, bus, start, internal}
+  void classify() {
+    unsigned upc = SEQ(upc) & 4095;
+    int k;
+    if (!TOP(bus_idle)) p_busy++;
+    if (!top->rst_n || SEQ(stopped_q) || SEQ(dbf_q)) { p_idle++; return; }
+    if (SEQ(retire)) { p_ret++; k = 0; if (SEQ(at_decode)) p_ins++; }
+    else if (SEQ(div_stall)) { p_div++; k = 1; }
+    else if (!TOP(bus_idle)) { p_bus++; k = 2; }
+    else if (TOP(req_valid) || TOP(fetch_valid) || TOP(tw_valid)) { p_st++; k = 3; }
+    else { p_int++; k = 4; }
+    p_map[upc * 5 + k]++;
+  }
+  void perf_report() {
+    if (!perf) return;
+    fprintf(stderr, "PERF %s clocks=%llu idle=%llu retire=%llu div=%llu bus=%llu "
+            "start=%llu internal=%llu busy=%llu insns=%llu\n",
+            getenv("RDVIRT_PERF"), (unsigned long long)clocks,
+            (unsigned long long)p_idle, (unsigned long long)p_ret,
+            (unsigned long long)p_div, (unsigned long long)p_bus,
+            (unsigned long long)p_st, (unsigned long long)p_int, (unsigned long long)p_busy,
+            (unsigned long long)p_ins);
+    const char *mf = getenv("RDVIRT_PERFMAP");
+    if (!mf) return;
+    FILE *f = fopen(mf, "w");
+    if (!f) return;
+    for (unsigned a = 0; a < 4096; a++) {
+      uint64_t *c = &p_map[a * 5];
+      if (c[0] + c[1] + c[2] + c[3] + c[4])
+        fprintf(f, "%u %llu %llu %llu %llu %llu\n", a, (unsigned long long)c[0],
+                (unsigned long long)c[1], (unsigned long long)c[2],
+                (unsigned long long)c[3], (unsigned long long)c[4]);
+    }
+    fclose(f);
+  }
+
   // What the last step saw.
   int iack = 0;
   bool fault = false;
@@ -80,8 +125,12 @@ struct RtlModel {
   RtlOptions o;
   RtlModel(Machine *mm, const RtlOptions &oo) : m(mm), o(oo) {
     top = new Vrd68031_top{&ctx};
+    const char *pe = getenv("RDVIRT_PERF");
+    perf = pe && *pe;
+    if (perf) p_map.assign(4096 * 5, 0);
   }
   ~RtlModel() {
+    perf_report();
 #if VM_TRACE
     if (vcd) { vcd->close(); delete vcd; }
 #endif
@@ -267,6 +316,7 @@ struct RtlModel {
   }
 
   void half(bool rising) {
+    if (rising && perf) classify();
     if (rising) pre_posedge();
     else pre_negedge();
     top->clk = rising;

@@ -186,6 +186,16 @@ rd68031_top #(.ICACHE_ENTRIES (`TB_ICACHE_ENTRIES),
     .refill_n_o (refill_n_o), .status_n_o (status_n_o)
 );
 
+// Where the clocks go, printed with +perf (sim/models/rd68031_perf.sv; RD68032's
+// X1, doc/rd68032.md). It only watches.
+rd68031_perf u_perf (
+    .clk (clk), .rst_n (rst_n),
+    .retire (dut.u_seq.retire), .at_decode (dut.u_seq.at_decode),
+    .stopped (dut.u_seq.stopped_q), .dbf (dut.u_seq.dbf_q),
+    .div_stall (dut.u_seq.div_stall), .bus_idle (dut.bus_idle),
+    .bus_asked (dut.req_valid || dut.fetch_valid || dut.tw_valid),
+    .upc (dut.u_seq.upc));
+
 logic [1:0] dsack32, dsack16, dsack8, dsackb;
 wire [31:0] d32, d16, d8, db;
 logic       oe32, oe16, oe8, oeb;
