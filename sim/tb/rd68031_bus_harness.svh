@@ -42,6 +42,9 @@ localparam real SNAP = 5.0;
 
 logic clk;
 logic rst_n;
+`ifdef RD_VARIANT_32
+logic clk_core;   // RD68032's core clock; clk is its clk_bus
+`endif
 
 // Sequencer side of the bus unit.
 logic        pending;
@@ -172,8 +175,18 @@ wire        cbreq_pin = cbreq_oe ? cbreq_n_o : 1'bz;
 wire [31:0] mmu_l1_addr;
 wire        mmu_ci = dut.take_fetch ? fetch_ciout : req_ciout;
 
+`ifdef RD_VARIANT_32
+// RD68032's bus unit, on clk_core with the two bus-edge enables (doc/rd68032.md).
+logic r32_en_r, r32_en_f, r32_phase_err;
+rd68032_phase #(.N (`RD_N)) u_r32_phase (
+    .clk_core (clk_core), .clk_bus (clk), .rst_n (rst_n),
+    .en_r (r32_en_r), .en_f (r32_en_f), .phase_err (r32_phase_err));
+rd68032_biu dut (
+    .clk (clk_core), .en_r (r32_en_r), .en_f (r32_en_f), .rst_n (rst_n),
+`else
 rd68031_biu dut (
     .clk (clk), .rst_n (rst_n),
+`endif
     .req_valid (req_valid), .req_want (pending),
     .req_kind (req_kind), .req_fc (req_fc),
     .req_addr (req_addr), .req_bytes (req_bytes), .req_wdata (req_wdata),
@@ -245,6 +258,10 @@ rd68031_biu dut (
     .cdis_n_i (~cdis_drv), .mmudis_n_i (~mmudis_drv),
     .refill_n_o (refill_n_o), .status_n_o (status_n_o)
 );
+
+`define PINLOG_DUT dut
+`define PINLOG_EXTRA 1'b0
+`include "rd68031_pinlog.svh"
 
 // ---------------------------------------------------------------------------
 // Slaves
@@ -336,15 +353,39 @@ rd68031_slave #(.PORT_BYTES (4), .WAITS (0), .SYNC (1'b1), .BURST (1'b0),
 // ---------------------------------------------------------------------------
 // Clock, reset, bookkeeping
 // ---------------------------------------------------------------------------
+`ifdef RD_VARIANT_32
+// clk_bus (clk) and clk_core from one process, as in rd68031_core_harness.svh:
+// every bus edge is a rising clk_core edge, in the same time step.
+int unsigned clk_k;
+initial begin
+  if (!$value$plusargs("period=%f", CLK_PERIOD)) CLK_PERIOD = 50.0;
+  clk = 1'b0;
+  clk_core = 1'b1;
+  clk_k = 0;
+  forever begin
+    #(CLK_PERIOD/(2.0*`RD_N));
+    clk_k = clk_k + 1;
+    clk_core = ~clk_core;
+    if (clk_k % `RD_N == 0) clk = ~clk;
+  end
+end
+`else
 initial begin
   if (!$value$plusargs("period=%f", CLK_PERIOD)) CLK_PERIOD = 50.0;
   clk = 1'b0;
   forever #(CLK_PERIOD/2.0) clk = ~clk;
 end
+`endif
 
 int unsigned as_count;
 int unsigned ocs_count;
 int unsigned fails;
+`ifdef RD_VARIANT_32
+always @(posedge r32_phase_err) begin
+  fails = fails + 1;
+  $display("  FAIL: RD68032 phase_err: a bus half period was not N/2 core clocks");
+end
+`endif
 int unsigned checks;
 
 initial begin

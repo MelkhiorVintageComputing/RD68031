@@ -69,6 +69,16 @@ initial begin
   avec_n_i = 1'b1;
 end
 
+// IPL reaches the pins 1 ns after a testbench sets it, as through a board's
+// wiring. The testbenches raise and drop it on a falling edge (`@(negedge clk)`,
+// or as AS asserts), which is where the synchroniser samples it (UM 7.1): left
+// at the same instant, whether the sample takes the old level or the new one is
+// up to the order in which the simulator runs that time step's processes. Moved
+// off the edge, it is taken on the next falling edge, whatever the order and
+// whatever the core clock (RD68032, doc/rd68032.md).
+wire [2:0] ipl_pin_n;
+assign #1 ipl_pin_n = ipl_n_i;
+
 // BERR has two sources and one pin, so the pin is driven here and the two ways
 // of asking for it are variables a testbench sets.
 //
@@ -176,7 +186,7 @@ rd68031_top #(.ICACHE_ENTRIES (`TB_ICACHE_ENTRIES),
     .dsack_n_i (dsack_n_i), .sterm_n_i (sterm_n_i),
     .ciin_n_i (ciin_n_i), .ciout_n_o (ciout_n_o), .ciout_oe (ciout_oe),
     .cbreq_n_o (cbreq_n_o), .cbreq_oe (cbreq_oe), .cback_n_i (cback_n_i),
-    .ipl_n_i (ipl_n_i), .ipend_n_o (ipend_n_o), .avec_n_i (avec_n_i),
+    .ipl_n_i (ipl_pin_n), .ipend_n_o (ipend_n_o), .avec_n_i (avec_n_i),
     .br_n_i (1'b1), .bg_n_o (bg_n_o), .bgack_n_i (1'b1),
     .berr_n_i (berr_n_i),
     .reset_n_i (reset_in_n & ~reset_n_oe), .reset_n_o (reset_n_o),
@@ -185,6 +195,10 @@ rd68031_top #(.ICACHE_ENTRIES (`TB_ICACHE_ENTRIES),
     .cdis_n_i (cdis_n_i), .mmudis_n_i (mmudis_n_i),
     .refill_n_o (refill_n_o), .status_n_o (status_n_o)
 );
+
+`define PINLOG_DUT dut
+`define PINLOG_EXTRA dut.ipend_n_o
+`include "rd68031_pinlog.svh"
 
 // Where the clocks go, printed with +perf (sim/models/rd68031_perf.sv; RD68032's
 // X1, doc/rd68032.md). It only watches.
@@ -276,19 +290,20 @@ rd68031_slave #(.PORT_BYTES (4), .WAITS (0), .SYNC (1'b1), .BURST (1'b1),
 `ifdef RD_VARIANT_32
 // RD68032: clk_bus (clk here) and clk_core, N times its frequency, from one
 // process, so that a bus edge and the core edge it falls on are the same time
-// step. clk_core rises on every odd half-period count; clk toggles on the counts
-// 1, N+1, 2N+1, ..., so with N even each bus edge, rising or falling, is a
-// rising clk_core edge (doc/rd68032.md).
+// step. clk_core starts high and rises on every even half-period count;
+// clk toggles on the counts N, 2N, 3N, ..., as in RD68031 (first rise at
+// CLK_PERIOD/2), so with N even each bus edge is a rising clk_core edge
+// (doc/rd68032.md).
 int unsigned clk_k;
 initial begin
   clk = 1'b0;
-  clk_core = 1'b0;
+  clk_core = 1'b1;
   clk_k = 0;
   forever begin
     #(CLK_PERIOD/(2.0*`RD_N));
     clk_k = clk_k + 1;
     clk_core = ~clk_core;
-    if (clk_k % `RD_N == 1) clk = ~clk;
+    if (clk_k % `RD_N == 0) clk = ~clk;
   end
 end
 `else
@@ -305,6 +320,13 @@ initial begin
   checks = 0;
 end
 
+`ifdef RD_VARIANT_32
+always @(posedge dut.phase_err) begin
+  fails = fails + 1;
+  $display("  FAIL: RD68032 phase_err: a bus half period was not N/2 core clocks");
+end
+
+`endif
 task automatic check(input bit ok, input string what);
   checks = checks + 1;
   if (!ok) begin

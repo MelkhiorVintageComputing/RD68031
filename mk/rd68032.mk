@@ -12,9 +12,10 @@
 
 N ?= 2
 
-# The forked modules, and the RD68031 files they replace.
-R32_FORKS := top
-R32_SRCS  := $(foreach m,$(R32_FORKS),rtl/rd68032/rd68032_$(m).sv)
+# The forked modules, and the RD68031 files they replace; then RD68032's own.
+R32_FORKS := top biu sync dedge_ff
+R32_NEW   := phase
+R32_SRCS  := $(foreach m,$(R32_FORKS) $(R32_NEW),rtl/rd68032/rd68032_$(m).sv)
 
 TOP   := rd68032_top
 SRCS  := $(filter-out $(foreach m,$(R32_FORKS),rtl/rd68031_$(m).sv),$(SRCS)) $(R32_SRCS)

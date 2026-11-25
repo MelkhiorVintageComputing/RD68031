@@ -657,9 +657,12 @@ module rd68031_timing_tb;
     // The RESET instruction's pulse (UM 7.8).
     // -------------------------------------------------------------------
     scenario("reset");
-    @(posedge clk); reset_req_drv = 1'b1;
+    // Nonblocking, as the sequencer's register drives it: the bus unit sees the
+    // request from the next rising edge. A blocking write here races the bus
+    // unit's own sample on this edge (RD68032, doc/rd68032.md).
+    @(posedge clk); reset_req_drv <= 1'b1;
     @(negedge reset_busy);
-    @(posedge clk); reset_req_drv = 1'b0;
+    @(posedge clk); reset_req_drv <= 1'b0;
     quiesce();
 
     // -------------------------------------------------------------------

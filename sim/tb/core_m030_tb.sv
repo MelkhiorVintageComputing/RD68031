@@ -265,19 +265,20 @@ module core_m030_tb;
 `ifdef RD_VARIANT_32
   // RD68032: clk_bus (clk here) and clk_core, N times its frequency, from one
   // process, so that a bus edge and the core edge it falls on are the same time
-  // step. clk_core rises on every odd half-period count; clk toggles on the counts
-  // 1, N+1, 2N+1, ..., so with N even each bus edge, rising or falling, is a
-  // rising clk_core edge (doc/rd68032.md).
+  // step. clk_core starts high and rises on every even half-period count;
+  // clk toggles on the counts N, 2N, 3N, ..., as in RD68031 (first rise at
+  // CLK_PERIOD/2), so with N even each bus edge is a rising clk_core edge
+  // (doc/rd68032.md).
   int unsigned clk_k;
   initial begin
     clk = 1'b0;
-    clk_core = 1'b0;
+    clk_core = 1'b1;
     clk_k = 0;
     forever begin
       #(CLK_PERIOD/(2.0*`RD_N));
       clk_k = clk_k + 1;
       clk_core = ~clk_core;
-      if (clk_k % `RD_N == 1) clk = ~clk;
+      if (clk_k % `RD_N == 0) clk = ~clk;
     end
   end
 `else

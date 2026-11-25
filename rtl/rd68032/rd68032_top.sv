@@ -8,9 +8,11 @@
 // RD68031's, plus the two clocks: clk_bus, the board's CLK, and clk_core, N times
 // its frequency, rising edges aligned, from the FPGA's PLL.
 //
-// X0 placeholder: the RD68031 units, every one on clk_bus, both edges, exactly as
-// in rd68031_top; clk_core is not used yet. X2 moves the bus unit and the rest of
-// the core onto clk_core.
+// X2, compatibility mode: the bus unit (rd68032_biu) runs on clk_core, single
+// edge, enabled per bus edge by rd68032_phase; the rest of the core is RD68031's,
+// on clk_bus, rising edge only, as there. Every register then changes at the same
+// instant as in RD68031, and the pins are RD68031's, clock for clock. X3 moves the
+// rest of the core onto clk_core.
 //
 // Note the fully-scoped rd68031_pkg:: references and the plain-vector ports: yosys
 // 0.52 supports neither `import pkg::*` nor user types on ports. See
@@ -105,8 +107,16 @@ module rd68032_top #(
     output logic        status_n_o  // never three-stated
 );
 
-  // X0: everything runs on the bus clock, as in RD68031.
+  // X2: the core outside the bus unit runs at the bus rate, on clk_bus's rising
+  // edges, which are rising edges of clk_core with en_r.
   wire clk = clk_bus;
+
+  // Which core edge is which bus edge.
+  logic en_r, en_f;
+  logic phase_err;   // never set; the testbenches check it
+  rd68032_phase #(.N (N)) u_phase (
+      .clk_core (clk_core), .clk_bus (clk_bus), .rst_n (rst_n),
+      .en_r (en_r), .en_f (en_f), .phase_err (phase_err));
 
   // ==========================================================================
   // Sequencer to bus unit: one request per OPERAND, not per bus cycle.
@@ -520,8 +530,10 @@ module rd68032_top #(
     end
   endgenerate
 
-  rd68031_biu #(.ADDR_HIZ_BETWEEN_CYCLES (ADDR_HIZ_BETWEEN_CYCLES)) u_biu (
-      .clk            (clk),
+  rd68032_biu #(.ADDR_HIZ_BETWEEN_CYCLES (ADDR_HIZ_BETWEEN_CYCLES)) u_biu (
+      .clk            (clk_core),
+      .en_r           (en_r),
+      .en_f           (en_f),
       .rst_n          (rst_n),
 
       .req_valid      (req_valid),
