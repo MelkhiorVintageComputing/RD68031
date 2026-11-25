@@ -20,6 +20,9 @@ localparam real CLK_PERIOD = 60.0;
 
 logic clk;
 logic rst_n;
+`ifdef RD_VARIANT_32
+logic clk_core;   // RD68032's core clock; clk is its clk_bus
+`endif
 
 // Pins.
 logic  [2:0] fc_o;
@@ -148,10 +151,18 @@ localparam bit TB_CP = 1'b1;
 localparam bit TB_CP = 1'b0;
 `endif
 
+`ifdef RD_VARIANT_32
+rd68032_top #(.N (`RD_N),
+              .ICACHE_ENTRIES (`TB_ICACHE_ENTRIES),
+              .DCACHE_ENTRIES (`TB_DCACHE_ENTRIES),
+              .COPROCESSOR (TB_CP)) dut (
+    .clk_bus (clk), .clk_core (clk_core), .rst_n (rst_n),
+`else
 rd68031_top #(.ICACHE_ENTRIES (`TB_ICACHE_ENTRIES),
               .DCACHE_ENTRIES (`TB_DCACHE_ENTRIES),
               .COPROCESSOR (TB_CP)) dut (
     .clk (clk), .rst_n (rst_n),
+`endif
     .fc_o (fc_o), .fc_oe (fc_oe),
     .a_o (a_o), .a_oe (a_oe),
     .d_i (dbus), .d_o (d_o), .d_oe (d_oe),
@@ -252,10 +263,30 @@ rd68031_slave #(.PORT_BYTES (4), .WAITS (0), .SYNC (1'b1), .BURST (1'b1),
     .d_o (db), .d_oe (oeb), .dsack_n_o (dsackb), .sterm_n_o (stermb),
     .cback_n_o (cbackb), .ciin_n_o (ciinb));
 
+`ifdef RD_VARIANT_32
+// RD68032: clk_bus (clk here) and clk_core, N times its frequency, from one
+// process, so that a bus edge and the core edge it falls on are the same time
+// step. clk_core rises on every odd half-period count; clk toggles on the counts
+// 1, N+1, 2N+1, ..., so with N even each bus edge, rising or falling, is a
+// rising clk_core edge (doc/rd68032.md).
+int unsigned clk_k;
+initial begin
+  clk = 1'b0;
+  clk_core = 1'b0;
+  clk_k = 0;
+  forever begin
+    #(CLK_PERIOD/(2.0*`RD_N));
+    clk_k = clk_k + 1;
+    clk_core = ~clk_core;
+    if (clk_k % `RD_N == 1) clk = ~clk;
+  end
+end
+`else
 initial begin
   clk = 1'b0;
   forever #(CLK_PERIOD/2.0) clk = ~clk;
 end
+`endif
 
 int unsigned fails;
 int unsigned checks;

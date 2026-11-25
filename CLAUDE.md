@@ -91,6 +91,7 @@ the oracle runs) may run up to **4 at a time** in parallel, using at most 4 core
 | Path | What |
 |---|---|
 | `rtl/` | the processor, one module per file, prefix `rd68031_` |
+| `rtl/rd68032/` | RD68032's forked modules, prefix `rd68032_`; `mk/rd68032.mk` selects them |
 | `rtl/gen/` | generated from `tools/ucode/` — microcode store, decoders, frame package |
 | `tools/` | microcode assembler, test runners, timing solver, doc generators (Python) |
 | `tools/cosim/uae030/` | the harness around the WinUAE MC68030 core: traces, vectors |
@@ -204,6 +205,32 @@ make quartus AFAMILY='"MAX 10"' APART=10M50DAF484C6GES   # ... or a MAX 10
 ```
 
 `make help` lists every target, grouped as above.
+
+## RD68032, the variant at N times the bus clock
+
+RD68032 (branch `rd68032-devel`, `doc/rd68032.md`) is RD68031 with its core on a
+second clock, `clk_core`, N times the bus clock and phase-aligned with it. The aim
+is more speed on the same board bus. Its goals and hard rules are RD68031's, plus
+these:
+
+- **RD68031 is not affected.** No `rtl/rd68031_*` file changes for RD68032's sake.
+  RD68031's `make check` must stay byte-identical with and without RD68032's work.
+  A change RD68032 needs goes into its own copy in `rtl/rd68032/`.
+- **Fork a module only when it has to change.** `mk/rd68032.mk` swaps each copy
+  in for RD68031's file. `rtl/rd68032/FORKS` records the RD68031 commit each copy
+  is current with.
+  - `tools/fork_diff.py` lists the RD68031 changes not yet ported.
+  - A fix to a shared or forked RD68031 module is ported to the copy, and `FORKS`
+    is moved forward.
+- **Keep instance and probed-signal names.** The testbenches reach into
+  `dut.u_seq`, `dut.u_biu` and the rest. Under `RD_VARIANT_32` they instantiate
+  `rd68032_top` and nothing else changes.
+
+```sh
+make VARIANT=rd68032 lint audit sim     # N=2 (build/rd68032-n2)
+make VARIANT=rd68032 N=4 sim            # N=4 (build/rd68032-n4)
+python3 tools/fork_diff.py              # RD68031 changes the forks lack
+```
 
 ## Tooling notes
 

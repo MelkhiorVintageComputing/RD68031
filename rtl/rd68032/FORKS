@@ -1,0 +1,6 @@
+# The RD68031 modules RD68032 has forked, and the RD68031 commit each copy is
+# current with. tools/fork_diff.py lists what RD68031 has changed in them since;
+# porting a change moves its commit here. doc/rd68032.md, "Keeping the fork".
+#
+# module   rd68031 file              ported up to
+top        rtl/rd68031_top.sv        084eca2

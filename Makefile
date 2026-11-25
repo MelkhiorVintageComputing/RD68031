@@ -59,6 +59,15 @@ VLT  := rtl/rd68031.vlt
 IVFLAGS := -g2012 -Wall -Wno-timescale -DTB_ICACHE_ENTRIES=$(ICACHE_ENTRIES) \
            -DTB_DCACHE_ENTRIES=$(DCACHE_ENTRIES)
 
+# The variant: rd68031, or rd68032 -- the core at N times the bus clock, whose
+# file list, top and build directory mk/rd68032.mk sets (doc/rd68032.md).
+# RD68031 is the default and reads no fragment, so that nothing it builds can
+# depend on one.
+VARIANT ?= rd68031
+ifneq ($(VARIANT),rd68031)
+include mk/$(VARIANT).mk
+endif
+
 .PHONY: netbsd-disk netbsd-sun3x netbsd-sun3x-m68030 sunos-disk sunos-sun3x sunos-sun3x-m68030 sim-progs
 .PHONY: fpu-mmu
 .PHONY: all help dirs lint lint-source lint-iverilog lint-verilator lint-yosys \

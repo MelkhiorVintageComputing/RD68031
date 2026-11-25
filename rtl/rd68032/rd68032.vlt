@@ -1,0 +1,13 @@
+`verilator_config
+
+// SPDX-License-Identifier: CERN-OHL-S-2.0
+// Copyright 2026 Romain Dolbeau
+// Source location: https://github.com/MelkhiorVintageComputing/RD68031
+
+// Waivers for RD68032, read after rtl/rd68031.vlt. Every one has a reason.
+
+// X0 placeholder: rd68032_top runs everything on clk_bus, as RD68031 does, and
+// neither the core clock nor the ratio is used yet. X2 uses both and removes
+// these two.
+lint_off -rule UNUSEDSIGNAL -file "*rtl/rd68032/rd68032_top.sv" -match "*clk_core*"
+lint_off -rule UNUSEDPARAM -file "*rtl/rd68032/rd68032_top.sv" -match "*'N'*"
