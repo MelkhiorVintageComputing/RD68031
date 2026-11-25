@@ -49,6 +49,9 @@ module core_fpu_mmu_tb;
   logic        reset_n_o, reset_n_oe, refill_n_o, status_n_o, fpu_cs;
   wire  [31:0] s_d;
   wire         s_oe;
+  // The timer's request and its acknowledge, below.
+  logic        timer_en, irq;
+  wire iack = as_oe && !as_n_o && fc_o == 3'd7 && a_o[19:16] == 4'hF;
 
   rd68031_fpu dut (
       .clk (clk), .rst_n (rst_n),
@@ -83,10 +86,8 @@ module core_fpu_mmu_tb;
   // The timer: a request at level 5 between tbase and tbase + tmask clocks
   // after the last one was acknowledged (200 and 2,247 unless +tbase= and
   // +tmask= say otherwise), the acknowledge answered with AVEC.
-  logic        timer_en, irq;
   logic [15:0] lfsr, seed;
   int unsigned tcount, nirq, tbase, tmask;
-  wire iack = as_oe && !as_n_o && fc_o == 3'd7 && a_o[19:16] == 4'hF;
   always @(posedge clk) begin
     if (!rst_n || !timer_en) begin
       irq <= 1'b0;

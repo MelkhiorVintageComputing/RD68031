@@ -231,7 +231,7 @@ ucode-check: dirs
 # until M10 adds instructions the generator has no group for yet.
 VECGROUPS := all
 
-TBS := $(filter-out core_ea_tb core_vec_tb core_cosim_tb core_cycles_tb core_cputest_tb core_pins_tb,$(patsubst sim/tb/%.sv,%,$(wildcard sim/tb/*_tb.sv)))
+TBS := $(filter-out core_ea_tb core_vec_tb core_cosim_tb core_cycles_tb core_cputest_tb core_pins_tb core_fpu_mmu_tb,$(patsubst sim/tb/%.sv,%,$(wildcard sim/tb/*_tb.sv)))
 
 # COPROCESSOR=1 builds the coprocessor interface into every core testbench, and
 # puts the scripted coprocessor of sim/models/rd68031_cpmodel.sv on the bus.
