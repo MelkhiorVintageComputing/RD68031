@@ -161,8 +161,12 @@ localparam bit TB_CP = 1'b1;
 localparam bit TB_CP = 1'b0;
 `endif
 
+// RD68032's core divider, 1 unless the build says (mk/rd68032.mk).
+`ifndef RD_CORE_DIV
+`define RD_CORE_DIV 1
+`endif
 `ifdef RD_VARIANT_32
-rd68032_top #(.N (`RD_N),
+rd68032_top #(.N (`RD_N), .CORE_DIV (`RD_CORE_DIV),
               .ICACHE_ENTRIES (`TB_ICACHE_ENTRIES),
               .DCACHE_ENTRIES (`TB_DCACHE_ENTRIES),
               .COPROCESSOR (TB_CP)) dut (
@@ -313,6 +317,24 @@ initial begin
 end
 `endif
 
+// The clock the core side runs on, for whatever samples the sequencer or the
+// fetch unit: RD68031's one clock, RD68032's clk_core (from X3, the sequencer
+// and the fetch unit retire on every core edge) -- but the bus clock in its
+// compatibility mode (COMPAT=1, CORE_DIV = N). `CPERIOD is its period.
+`ifdef RD_COMPAT
+`define CCLK clk
+`define CPERIOD (CLK_PERIOD)
+`define CRATIO 1
+`elsif RD_VARIANT_32
+`define CCLK clk_core
+`define CPERIOD (CLK_PERIOD / `RD_N)
+`define CRATIO `RD_N
+`else
+`define CCLK clk
+`define CPERIOD (CLK_PERIOD)
+`define CRATIO 1
+`endif
+
 int unsigned fails;
 int unsigned checks;
 initial begin
@@ -321,6 +343,22 @@ initial begin
 end
 
 `ifdef RD_VARIANT_32
+// The sequencer's orders to the units at the bus rate land on a bus edge, the
+// only edge they act on (rd68032_seq): the MMU's commands, the cache clears,
+// and RTE's hand-back and its cancellation -- one that cancels something: a
+// microword after RESUME that asked for an operand has taken the hand-back.
+// In the compatibility mode the core is on the bus clock, so they always do.
+`ifndef RD_COMPAT
+always @(posedge clk_core)
+  if (rst_n && !dut.en_r
+      && (dut.mmu_go || (dut.cach_op != 4'd0) || dut.rst_op_valid
+          || (dut.rst_cancel && dut.u_biu.rst_pend_q && !dut.u_biu.rst_post_q))) begin
+    fails = fails + 1;
+    $display("  FAIL: RD68032: an order to the bus side off a bus edge at %0t (mmu_go %b cach_op %b rst_op_valid %b rst_cancel %b)",
+             $time, dut.mmu_go, dut.cach_op, dut.rst_op_valid, dut.rst_cancel);
+  end
+`endif
+
 always @(posedge dut.phase_err) begin
   fails = fails + 1;
   $display("  FAIL: RD68032 phase_err: a bus half period was not N/2 core clocks");
@@ -413,7 +451,7 @@ wire boundary = dut.u_seq.retire && seq_is_decode && !dut.u_seq.fault_now;
 // word that the operand finished cleanly, which is a falling-edge register --
 // so `retire` can rise at the falling edge itself. Sampling just after it sees
 // both kinds, and both hold until the rising edge.
-localparam real SETTLE = CLK_PERIOD / 8.0;
+localparam real SETTLE = `CPERIOD / 8.0;
 
 int unsigned instructions;
 int unsigned pipe_checks;
@@ -427,7 +465,7 @@ initial begin
   boundary_q   = 1'b0;
 end
 
-always @(negedge clk) begin
+always @(negedge `CCLK) begin
   #(SETTLE);
   if (rst_n) begin
     if (boundary) instructions = instructions + 1;
@@ -458,14 +496,14 @@ task automatic step_one(input int limit, output bit ok);
   int n;
   ok = 1'b0;
   n  = 0;
-  while (!ok && n < limit) begin
-    @(negedge clk);
+  while (!ok && n < limit * `CRATIO) begin
+    @(negedge `CCLK);
     #(SETTLE);
     if (boundary) ok = 1'b1;
     n = n + 1;
   end
-  @(posedge clk);
-  #(CLK_PERIOD / 4.0);
+  @(posedge `CCLK);
+  #(`CPERIOD / 4.0);
 endtask
 
 // Run until the program counter settles on `spin`, or give up.
@@ -474,7 +512,7 @@ endtask
 // doc/checkpoint.md rule 9: a microword that waits for posted writes never
 // runs while one is outstanding -- in every core testbench, all the time. One
 // it has posted itself is the exception: that write has its data already.
-always @(posedge clk)
+always @(posedge `CCLK)
   if (rst_n && dut.u_seq.retire && dut.u_seq.uw[rd68031_ucode_pkg::U_SYNC_LSB]
       && dut.u_biu.post_busy && !dut.u_seq.post_own)
     check(1'b0, $sformatf("a sync microword (%0d) retired with a posted write out",
@@ -485,30 +523,88 @@ always @(posedge clk)
 // nothing (a coprocessor midinstruction frame), until something decodes.
 bit rte_walk;
 initial rte_walk = 1'b0;
-always @(posedge clk)
+always @(posedge `CCLK)
   if (!rst_n) rte_walk <= 1'b0;
   else if (dut.u_ifu.ckpt_wr && dut.u_ifu.ckpt_sel == rd68031_pkg::CK_PC_D)
     rte_walk <= 1'b1;
   else if (dut.u_seq.retire && (dut.u_seq.resumed_q || dut.u_seq.at_decode))
     rte_walk <= 1'b0;
 
+// RD68032 with its core at N times the bus clock (not the compatibility mode).
+`ifdef RD_VARIANT_32
+`ifndef RD_COMPAT
+`define RD_FULL_RATE
+`endif
+`endif
+
 task automatic run_until(input logic [31:0] spin, input int limit,
                          output bit reached);
   int n;
+`ifdef RD_FULL_RATE
+  bit posted, faulted, in_exc;
+  int busy_at;
+  busy_at = -1000;
+  in_exc  = 1'b0;
+`endif
   reached = 1'b0;
   n       = 0;
-  while (!reached && n < limit) begin
-    @(negedge clk);
+`ifdef RD_FULL_RATE
+  // RD68032's core can reach the spin while the posted write is still out, and
+  // that write's bus error is then taken after it. A spin reached with a write
+  // posted counts only if no fault is taken in the bus clocks after the write
+  // ends; if one is, the search goes on.
+  do begin
+    reached = 1'b0;
+`endif
+  while (!reached && n < limit * `CRATIO) begin
+    @(negedge `CCLK);
     // Not while RTE is unwinding a fault frame: it puts the program counter
     // back first, and a fault on a posted write is often taken at the very
     // spin a test waits for -- doc/checkpoint.md rule 9.
+`ifdef RD_FULL_RATE
+    // A fault taken as the program steps onto the spin: the program counter
+    // stays there while the frame is written, and the spin does not count
+    // until the handler has been fetched.
+    if (dut.u_seq.fault_now) in_exc = 1'b1;
+    else if (dut.u_ifu.pc_d !== spin) in_exc = 1'b0;
+    if (dut.u_ifu.pc_d === spin && dut.u_ifu.pf_dvalid && !rte_walk && !in_exc)
+      reached = 1'b1;
+    if (dut.u_biu.post_busy) busy_at = n;
+`else
     if (dut.u_ifu.pc_d === spin && dut.u_ifu.pf_dvalid && !rte_walk)
       reached = 1'b1;
+`endif
     n = n + 1;
   end
+`ifdef RD_FULL_RATE
+    // ... or ended in the last two bus clocks: its bus error has ended it,
+    // and the fault is still on its way to the sequencer.
+    posted  = reached && (dut.u_biu.post_busy || n - busy_at <= 2 * `CRATIO);
+    faulted = 1'b0;
+    while (reached && dut.u_biu.post_busy) begin
+      @(negedge `CCLK);
+      n = n + 1;
+      if (dut.u_seq.fault_now) faulted = 1'b1;
+    end
+`endif
   // A posted write may still be on the bus when the program reaches its spin
   // -- doc/checkpoint.md rule 9 -- and a test then looks at memory.
   while (reached && dut.u_biu.post_busy) @(negedge clk);
+`ifdef RD_FULL_RATE
+    if (posted && !faulted)
+      repeat (4 * `CRATIO) begin
+        @(negedge `CCLK);
+        n = n + 1;
+        if (dut.u_seq.fault_now) faulted = 1'b1;
+      end
+    // The handler is fetched before the spin can count again.
+    while (faulted && dut.u_ifu.pc_d === spin && n < limit * `CRATIO) begin
+      @(negedge `CCLK);
+      n = n + 1;
+    end
+  end while (faulted && n < limit * `CRATIO);
+  if (faulted) reached = 1'b0;
+`endif
 endtask
 
 // ---------------------------------------------------------------------------

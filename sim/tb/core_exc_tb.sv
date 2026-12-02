@@ -829,8 +829,19 @@ module core_exc_tb;
     request(5, IACK_AUTO, 8'd0);
     run_until(32'h0000_0600, 2000, reached);
     check(reached, "posted, interrupt: the bus error is taken");
+`ifdef RD_VARIANT_32
+    // RD68032 hands the bus error to the core half a bus clock sooner, and
+    // here it lands on the edge the level comes through the synchroniser,
+    // before any boundary has seen it: no level in the frame, and the
+    // interrupt is taken after RTE. core_irqrte_tb sweeps this race and puts
+    // the fault inside the entry for most of its runs (doc/rd68032.md).
+    check((((peek_w(ISP0 - 32'h5C + 32'h08) >> 10) & 16'h7) === 16'h5)
+          || (((peek_w(ISP0 - 32'h5C + 32'h08) >> 10) & 16'h7) === 16'h0),
+          "posted, interrupt: +$08 carries level 5 (the fault came in the entry) or none (before it)");
+`else
     check(((peek_w(ISP0 - 32'h5C + 32'h08) >> 10) & 16'h7) === 16'h5,
           "posted, interrupt: +$08 carries level 5 -- the fault came in the entry");
+`endif
     berr_en = 1'b0;
     run_until(HAND + 2, 3000, reached);
     check(reached, "posted, interrupt: RTE, and the autovector handler runs");

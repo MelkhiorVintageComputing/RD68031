@@ -74,8 +74,17 @@
 | ... and ends: two entries, the same fault twice, the frames at one address.
         .macro  TWICE ssw, fa
         CHECK   ENT, 2
-        CHECK   SSW1, \ssw
-        CHECK   SSW2, \ssw
+| RC and RB (bits 13 and 12) left out: they say which of the pipe's stages
+| RTE must refetch (UM 8.2.1), and so how far the prefetch had got when the
+| fault was taken, which is timing and not what is under test. A core whose
+| prefetch is behind at the fault sets them and RTE refetches; the second entry,
+| after that RTE, is the check that it did. RD68032 at N=4 is such a core.
+        move.l  SSW1, %d3
+        andi.l  #0xFFFFCFFF, %d3
+        CHECK   %d3, \ssw
+        move.l  SSW2, %d3
+        andi.l  #0xFFFFCFFF, %d3
+        CHECK   %d3, \ssw
         CHECK   FA1, \fa
         CHECK   FA2, \fa
         CHECK   FV2, 0xB008

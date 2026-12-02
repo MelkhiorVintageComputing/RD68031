@@ -32,6 +32,14 @@
 // (its flip-flops and the core's sample the same instant), then the edge is
 // evaluated, then the agent's combinational outputs are recomputed from the
 // new pins and evaluated again.
+//
+// RD68032 (-DRD68032 -DRD_N=N; doc/rd68032.md): rd68032_top, with clk_core N
+// times the bus clock. The model steps one core half period at a time, the
+// two clocks generated as the testbenches do (clk_core starts high, the bus
+// clock toggles on every Nth core half period, each bus edge a rising core
+// edge). The agent acts on bus edges only, the boundary is sampled after each
+// falling core edge, and a boundary may end a step in the middle of a bus
+// clock: the next step carries on from there. `clocks` counts bus clocks.
 
 #include "cpu_rtl.h"
 
@@ -40,8 +48,23 @@
 #include <cstring>
 #include <vector>
 
+#ifdef RD68032
+#include "Vrd68032_top.h"
+#include "Vrd68032_top___024root.h"
+typedef Vrd68032_top Vtop;
+#define SEQ(x) top->rootp->rd68032_top__DOT__u_seq__DOT__##x
+#define MMU(x) top->rootp->rd68032_top__DOT__u_mmu__DOT__##x
+#define IFU(x) top->rootp->rd68032_top__DOT__u_ifu__DOT__##x
+#define TOP(x) top->rootp->rd68032_top__DOT__##x
+#else
 #include "Vrd68031_top.h"
 #include "Vrd68031_top___024root.h"
+typedef Vrd68031_top Vtop;
+#define SEQ(x) top->rootp->rd68031_top__DOT__u_seq__DOT__##x
+#define MMU(x) top->rootp->rd68031_top__DOT__u_mmu__DOT__##x
+#define IFU(x) top->rootp->rd68031_top__DOT__u_ifu__DOT__##x
+#define TOP(x) top->rootp->rd68031_top__DOT__##x
+#endif
 #include "verilated.h"
 #if VM_TRACE
 #include "verilated_vcd_c.h"
@@ -49,14 +72,9 @@
 
 #include "machine.h"
 
-#define SEQ(x) top->rootp->rd68031_top__DOT__u_seq__DOT__##x
-#define MMU(x) top->rootp->rd68031_top__DOT__u_mmu__DOT__##x
-#define IFU(x) top->rootp->rd68031_top__DOT__u_ifu__DOT__##x
-#define TOP(x) top->rootp->rd68031_top__DOT__##x
-
 struct RtlModel {
   VerilatedContext ctx;
-  Vrd68031_top *top;
+  Vtop *top;
 #if VM_TRACE
   VerilatedVcdC *vcd = nullptr;
 #endif
@@ -124,7 +142,7 @@ struct RtlModel {
   Machine *m;
   RtlOptions o;
   RtlModel(Machine *mm, const RtlOptions &oo) : m(mm), o(oo) {
-    top = new Vrd68031_top{&ctx};
+    top = new Vtop{&ctx};
     const char *pe = getenv("RDVIRT_PERF");
     perf = pe && *pe;
     if (perf) p_map.assign(4096 * 5, 0);
@@ -315,6 +333,7 @@ struct RtlModel {
     top->d_i = d;
   }
 
+#ifndef RD68032
   void half(bool rising) {
     if (rising && perf) classify();
     if (rising) pre_posedge();
@@ -329,12 +348,48 @@ struct RtlModel {
     ts += 5;
     if (rising) clocks++;
   }
+#else
+  // One core half period. kph counts them; the bus clock toggles on every
+  // RD_N-th, which is a rising core edge.
+  unsigned kph = 0;
+  void core_half() {
+    kph++;
+    bool core = !top->clk_core;
+    bool bus_edge = (kph % RD_N) == 0;
+    bool bus = bus_edge ? !top->clk_bus : top->clk_bus;
+    if (bus_edge) {
+      if (bus && perf) classify();
+      if (bus) pre_posedge();
+      else pre_negedge();
+    }
+    top->clk_core = core;
+    top->clk_bus = bus;
+    top->eval();
+    comb();
+    top->eval();
+#if VM_TRACE
+    if (vcd) vcd->dump(ts);
+#endif
+    ts += 5;
+    if (bus_edge && bus) clocks++;
+  }
+  // To the next falling core edge, and from it to the rising one.
+  void core_fall() { do core_half(); while (top->clk_core); }
+  void core_rise() { do core_half(); while (!top->clk_core); }
+  // A whole bus half period: to the next bus edge.
+  void half(bool rising) { do core_half(); while (top->clk_bus != rising || (kph % RD_N) != 0); }
+#endif
 };
 
 RtlCpu::RtlCpu(Machine *m, const RtlOptions &o) : m_(m), o_(o) {
   v_.reset(new RtlModel(m, o));
-  Vrd68031_top *top = v_->top;
+  Vtop *top = v_->top;
+#ifdef RD68032
+  top->clk_bus = 0;
+  top->clk_core = 1;
+#else
   top->clk = 0;
+#endif
   top->rst_n = 0;
   top->d_i = 0;
   top->dsack_n_i = 3;
@@ -363,7 +418,7 @@ RtlCpu::~RtlCpu() {}
 uint64_t RtlCpu::clocks() const { return v_->clocks; }
 
 void RtlCpu::snapshot() {
-  Vrd68031_top *top = v_->top;
+  Vtop *top = v_->top;
   CpuRegs &r = regs_;
   for (int i = 0; i < 8; i++) r.d[i] = SEQ(dreg)[i];
   for (int i = 0; i < 7; i++) r.a[i] = SEQ(areg)[i];
@@ -389,7 +444,7 @@ void RtlCpu::snapshot() {
 
 StepResult RtlCpu::reset() {
   RtlModel &v = *v_;
-  Vrd68031_top *top = v.top;
+  Vtop *top = v.top;
   top->rst_n = 0;
   for (int i = 0; i < 8; i++) { v.half(true); v.half(false); }
   top->rst_n = 1;
@@ -403,7 +458,7 @@ StepResult RtlCpu::reset() {
 
 StepResult RtlCpu::run_until_retire() {
   RtlModel &v = *v_;
-  Vrd68031_top *top = v.top;
+  Vtop *top = v.top;
   v.iack = 0;
   v.fault = false;
   v.step = retired_;
@@ -417,10 +472,18 @@ StepResult RtlCpu::run_until_retire() {
   }
 #endif
   for (;;) {
+#ifdef RD68032
+    v.core_fall();
+#else
     v.half(false);
+#endif
     bool b = SEQ(retire) && SEQ(at_decode) && !SEQ(fault_now);
     if (SEQ(fault_now)) v.fault = true;
+#ifdef RD68032
+    v.core_rise();
+#else
     v.half(true);
+#endif
     if (b) {
       retired_++;
       iack_ = v.iack;

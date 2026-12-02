@@ -256,8 +256,15 @@ module core_fault_tb;
     // A data write of four bytes in supervisor data space.
     check_ssw(base, 1'b0, 4'h0, 1'b1, 1'b0, 1'b0, 2'b00, 3'd5, "write fault");
     check_stages(base, "write fault");
+`ifdef RD_VARIANT_32
+    // RD68032: the core may have gone round the BRA before the posted write's
+    // bus error comes back, and the instruction before is then the BRA.
+    check(peek_l(base + 32'h46) === CODE + 8 || peek_l(base + 32'h46) === CODE + 10,
+          "write fault: +$46 the instruction before that one: the write, or the BRA");
+`else
     check(peek_l(base + 32'h46) === CODE + 8,
           "write fault: +$46 the instruction before that one: the write");
+`endif
 
     // ======================================================================
     // The same write, but the bus error comes late: DSACK first, and BERR only
@@ -721,7 +728,16 @@ module core_fault_tb;
     check(reached, "fast -(An) write fault: the bus error is taken");
     // Posted: the instruction ended when the write was taken, so its step of
     // A1 stands, and RTE reruns the write alone.
+`ifdef RD_VARIANT_32
+    // RD68032 at N=4: the microword that steps A1 waits for the next word
+    // of the pipe, which cannot be fetched while the write holds the bus, and
+    // the bus error can come first -- the instruction then faults with A1 as
+    // it was, and RTE reruns it whole. Either is right; the rerun is checked.
+    check(dut.u_seq.areg[1] === GONE + 4 || dut.u_seq.areg[1] === GONE + 8,
+          "fast -(An) write fault: A1 stepped, the write posted");
+`else
     check(dut.u_seq.areg[1] === GONE + 4, "fast -(An) write fault: A1 stepped, the write posted");
+`endif
     check(peek_l(ISP0 - 32'h5C + 32'h10) === GONE + 4,
           "fast -(An) write fault: +$10 the address it wrote to");
     berr_en = 1'b0;

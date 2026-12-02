@@ -68,7 +68,7 @@ module core_cycles_tb;
   // At a boundary the instruction that is finishing is still in stage D; the one
   // that begins is there one clock later. So a boundary is noted, and whether it
   // began X is read at the next falling edge.
-  always @(negedge clk) begin
+  always @(negedge `CCLK) begin
     #(SETTLE);
     if (rst_n) begin
       if (pending) begin

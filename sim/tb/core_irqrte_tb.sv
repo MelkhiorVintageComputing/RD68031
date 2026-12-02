@@ -232,6 +232,14 @@ module core_irqrte_tb;
   // What every run must end with.
   task automatic finish_checks(input string what);
     run_until(ENDP, 8000, reached);
+`ifdef RD_FULL_RATE
+    // RD68032's core reaches the last BRA * with the write, its bus error,
+    // the frame's RTE and the interrupt it resumes still to come, and the
+    // program counter sits on the BRA through all of them. The spin is where
+    // the program ends whatever happens, so it is given the time to.
+    repeat (500) @(posedge clk);
+    run_until(ENDP, 8000, reached);
+`endif
     check(reached, {what, ": the program completes"});
     check(berrs == 1, $sformatf("%s: one bus error, not %0d", what, berrs));
     check(dut.u_seq.dreg[7] === 32'd1, {what, ": the bus error handler ran once"});

@@ -189,7 +189,7 @@ module core_cosim_tb;
     st_clk = 0; st_wr = 0; st_rd = 0; n_wr = 0; n_rd = 0; st_other = 0;
     st_fetch = 0;
   end
-  always @(posedge clk) if (stalls && rst_n) begin
+  always @(posedge `CCLK) if (stalls && rst_n) begin
     st_clk = st_clk + 1;
     if (dut.u_seq.bus_req) begin
       if (!dut.u_seq.retire) begin

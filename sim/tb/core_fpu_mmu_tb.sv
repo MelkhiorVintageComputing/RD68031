@@ -36,6 +36,9 @@ module core_fpu_mmu_tb;
   localparam logic [31:0] A_LOG   = 32'h0000_8100;
 
   logic        clk, rst_n;
+`ifdef RD_VARIANT_32
+  logic        clk_core;   // RD68032's core clock, N times clk
+`endif
   logic  [2:0] fc_o;
   logic        fc_oe;
   logic [31:0] a_o, d_o, d_i;
@@ -54,7 +57,11 @@ module core_fpu_mmu_tb;
   wire iack = as_oe && !as_n_o && fc_o == 3'd7 && a_o[19:16] == 4'hF;
 
   rd68031_fpu dut (
-      .clk (clk), .rst_n (rst_n),
+      .clk (clk),
+`ifdef RD_VARIANT_32
+      .clk_core (clk_core),
+`endif
+      .rst_n (rst_n),
       .fc_o (fc_o), .fc_oe (fc_oe), .a_o (a_o), .a_oe (a_oe),
       .d_i (d_i), .d_o (d_o), .d_oe (d_oe),
       .siz_o (siz_o), .siz_oe (siz_oe),
@@ -105,10 +112,27 @@ module core_fpu_mmu_tb;
     end
   end
 
+`ifdef RD_VARIANT_32
+  // As in rd68031_core_harness.svh: one process, each bus edge a rising
+  // clk_core edge.
+  int unsigned clk_k;
+  initial begin
+    clk = 1'b0;
+    clk_core = 1'b1;
+    clk_k = 0;
+    forever begin
+      #(CLK_PERIOD/(2.0*`RD_N));
+      clk_k = clk_k + 1;
+      clk_core = ~clk_core;
+      if (clk_k % `RD_N == 0) clk = ~clk;
+    end
+  end
+`else
   initial begin
     clk = 1'b0;
     forever #(CLK_PERIOD/2.0) clk = ~clk;
   end
+`endif
 
   int unsigned fails, checks;
   task automatic check(input bit ok, input string what);

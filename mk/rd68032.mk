@@ -13,7 +13,7 @@
 N ?= 2
 
 # The forked modules, and the RD68031 files they replace; then RD68032's own.
-R32_FORKS := top biu sync dedge_ff
+R32_FORKS := top biu sync dedge_ff seq
 R32_NEW   := phase
 R32_SRCS  := $(foreach m,$(R32_FORKS) $(R32_NEW),rtl/rd68032/rd68032_$(m).sv)
 
@@ -26,3 +26,28 @@ BUILD := build/rd68032-n$(N)
 # The testbenches' harnesses instantiate rd68032_top, with its two clocks, when
 # RD_VARIANT_32 is defined.
 IVFLAGS += -DRD_VARIANT_32 -DRD_N=$(N)
+
+# COMPAT=1: the compatibility mode, rd68032_top's CORE_DIV = N -- the core side
+# at the bus rate, the pins RD68031's edge for edge (X2; doc/rd68032.md). Its own
+# build directory.
+COMPAT ?= 0
+ifeq ($(COMPAT),1)
+BUILD := $(BUILD)-compat
+IVFLAGS += -DRD_COMPAT -DRD_CORE_DIV=$(N)
+else
+IVFLAGS += -DRD_CORE_DIV=1
+endif
+
+# rd-virt's RTL machine (sim/virt/build.sh): rd68032_top, the variant's files.
+VIRTENV := VTOP=rd68032_top RD_N=$(N) RTL_FILES="$(RTL)"
+
+# RD68032's own testbenches (sim/tb/*_x32_tb.sv), which `make sim` adds to
+# RD68031's: what only a core faster than the bus can get wrong. Not in the
+# compatibility mode, whose testbench list is RD68031's for the pin comparison.
+ifneq ($(COMPAT),1)
+VTBS := core_rawhit_x32_tb
+endif
+
+# `make cycles` regenerates its table in a copy of doc/timing-divergences.md in
+# the build directory: RD68031's document keeps RD68031's counts.
+CYCLES_DOC := $(BUILD)/timing-divergences.md

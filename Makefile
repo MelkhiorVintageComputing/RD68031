@@ -64,6 +64,9 @@ IVFLAGS := -g2012 -Wall -Wno-timescale -DTB_ICACHE_ENTRIES=$(ICACHE_ENTRIES) \
 # RD68031 is the default and reads no fragment, so that nothing it builds can
 # depend on one.
 VARIANT ?= rd68031
+# `make cycles` writes its table into RD68031's document; a variant points this
+# at a copy in its build directory, so that it never rewrites RD68031's.
+CYCLES_DOC := doc/timing-divergences.md
 ifneq ($(VARIANT),rd68031)
 include mk/$(VARIANT).mk
 endif
@@ -240,7 +243,9 @@ ucode-check: dirs
 # until M10 adds instructions the generator has no group for yet.
 VECGROUPS := all
 
-TBS := $(filter-out core_ea_tb core_vec_tb core_cosim_tb core_cycles_tb core_cputest_tb core_pins_tb core_fpu_mmu_tb,$(patsubst sim/tb/%.sv,%,$(wildcard sim/tb/*_tb.sv)))
+# A variant's own testbenches are named *_x32_tb and run only where its fragment
+# lists them (VTBS, mk/rd68032.mk).
+TBS := $(filter-out core_ea_tb core_vec_tb core_cosim_tb core_cycles_tb core_cputest_tb core_pins_tb core_fpu_mmu_tb %_x32_tb,$(patsubst sim/tb/%.sv,%,$(wildcard sim/tb/*_tb.sv))) $(VTBS)
 
 # COPROCESSOR=1 builds the coprocessor interface into every core testbench, and
 # puts the scripted coprocessor of sim/models/rd68031_cpmodel.sv on the bus.
@@ -415,7 +420,8 @@ paging: dirs
 # The --wrap options let the glue see a misaligned operand as the one operand
 # it is, rather than as the aligned pieces the core splits it into.
 # ---------------------------------------------------------------------------
-OBUILD  := $(BUILD)/uae030
+# The oracle is the same for every variant: one build, in build/.
+OBUILD  := build/uae030
 OSRC    := tools/cosim/uae030
 comma   := ,
 OWRAP   := mmu030_get_word_unaligned mmu030_get_long_unaligned \
@@ -586,8 +592,9 @@ cycles: dirs
 	@for f in $(BUILD)/cycles.out $(BUILD)/cycles_sync.out; do \
 	   grep -E '^  FAIL' $$f | head -20; \
 	   grep -q '^PASS' $$f || { tail -5 $$f; exit 1; }; done
+	@test $(CYCLES_DOC) = doc/timing-divergences.md || cp doc/timing-divergences.md $(CYCLES_DOC)
 	@python3 tools/cycles.py check $(BUILD)/cycles.out $(BUILD)/cycles_sync.out \
-	    --doc doc/timing-divergences.md
+	    --doc $(CYCLES_DOC)
 
 # ---------------------------------------------------------------------------
 # The caches are architecturally invisible
@@ -628,8 +635,8 @@ cache: dirs $(patsubst %,$(BUILD)/programs/%.hex,$(PROGS)) \
 	@echo "  -- the programs, both ways"
 	@ok=1; test -f $(NOCACHE)/cache.failed && { echo "  (failed so far: $$(tr '\n' ' ' < $(NOCACHE)/cache.failed))"; ok=0; }; \
 	for e in 0 64; do \
-	  iverilog -g2012 -Wall -Wno-timescale -DTB_ICACHE_ENTRIES=$$e \
-	      -DTB_DCACHE_ENTRIES=$$e -I sim/tb \
+	  iverilog $(filter-out -DTB_ICACHE_ENTRIES=% -DTB_DCACHE_ENTRIES=%,$(IVFLAGS)) \
+	      -DTB_ICACHE_ENTRIES=$$e -DTB_DCACHE_ENTRIES=$$e -I sim/tb \
 	      -o $(NOCACHE)/cosim$$e.vvp -s core_cosim_tb \
 	      $(RTL) sim/models/*.sv sim/tb/core_cosim_tb.sv \
 	      > $(NOCACHE)/cosim$$e.build.log 2>&1 \
@@ -725,7 +732,8 @@ cosim-mmu: dirs $(MMUHEX) build/programs/mmu_cosim.hex $(COWMMU).hex $(OBUILD)/u
 # ---------------------------------------------------------------------------
 AP030PROGS ?= busprobe mmu_cosim mmu_walk mmu_regs mmu_fault cow_mmu
 APBUILD    := $(BUILD)/ap030
-APBENCH    := $(APBUILD)/obj_bench/ap030_tb
+# AP68030 is the same for every variant: one build, in build/ap030.
+APBENCH    := build/ap030/obj_bench/ap030_tb
 
 build/programs/busprobe.hex: sim/programs/busprobe.S sim/programs/mmu_common.inc sim/programs/mmu.ld
 	@mkdir -p build/programs
@@ -737,13 +745,14 @@ build/programs/busprobe.hex: sim/programs/busprobe.S sim/programs/mmu_common.inc
 
 $(APBENCH): sim/ap030/ap030_tb.sv sim/ap030/build_bench.sh sim/models/rd68031_slave.sv \
             sim/models/rd68031_busmon.sv sim/models/rd68031_knobs.svh
-	@echo "  ap030: building AP68030 into $(APBUILD)/obj_bench (Verilator, alone)"
-	@sh sim/ap030/build_bench.sh $(abspath $(APBUILD))/obj_bench
+	@echo "  ap030: building AP68030 into build/ap030/obj_bench (Verilator, alone)"
+	@sh sim/ap030/build_bench.sh $(abspath build/ap030)/obj_bench
 
 ap030: dirs $(APBENCH) build/programs/busprobe.hex build/programs/mmu_cosim.hex $(MMUHEX) $(COWMMU).hex
 	@mkdir -p $(APBUILD)/run
 	@iverilog $(IVFLAGS) -I sim/tb -I sim/models -o $(BUILD)/core_pins_tb.vvp -s core_pins_tb \
-	    $(RTL) sim/models/rd68031_slave.sv sim/models/rd68031_busmon.sv sim/tb/core_pins_tb.sv \
+	    $(RTL) sim/models/rd68031_slave.sv sim/models/rd68031_busmon.sv sim/models/rd68031_perf.sv \
+	    sim/tb/core_pins_tb.sv \
 	    > $(BUILD)/core_pins_tb.build.log 2>&1 \
 	  || { grep -v $(NOTES) $(BUILD)/core_pins_tb.build.log; exit 1; }
 	@ok=1; for p in $(AP030PROGS); do \
@@ -778,29 +787,34 @@ ap030: dirs $(APBENCH) build/programs/busprobe.hex build/programs/mmu_cosim.hex 
 #
 # The corpus is regenerated only when the ini or the generator changes.
 # ---------------------------------------------------------------------------
+# The generator and its corpus are the oracle's, shared by every variant
+# (CTORACLE); the bench converted from them is per build (CTBUILD). For
+# RD68031 the two are the same directory.
+CTORACLE    := build/cputest
 CTBUILD     := $(BUILD)/cputest
 CPUTEST_INI ?= tools/cputest/cputestgen.ini
 CPUTEST_SEL ?=
 CPUTEST_MAX ?= 40
 
-$(CTBUILD)/gen/cputestgen: tools/cputest/build.sh tools/cputest/compat/cputest_compat.h \
+$(CTORACLE)/gen/cputestgen: tools/cputest/build.sh tools/cputest/compat/cputest_compat.h \
                            tools/cputest/compat/ua_stub.cpp
-	@mkdir -p $(CTBUILD)/gen
-	@echo "  cputest: building cputestgen into $(CTBUILD)/gen"
-	@JOBS=3 sh tools/cputest/build.sh $(CTBUILD)/gen > $(CTBUILD)/gen.log 2>&1 \
-	  || { tail -30 $(CTBUILD)/gen.log; exit 1; }
+	@mkdir -p $(CTORACLE)/gen
+	@echo "  cputest: building cputestgen into $(CTORACLE)/gen"
+	@JOBS=3 sh tools/cputest/build.sh $(CTORACLE)/gen > $(CTORACLE)/gen.log 2>&1 \
+	  || { tail -30 $(CTORACLE)/gen.log; exit 1; }
 
-$(CTBUILD)/run/stamp: $(CTBUILD)/gen/cputestgen $(CPUTEST_INI) tools/cputest/generate.sh
-	@rm -rf $(CTBUILD)/run
-	@mkdir -p $(CTBUILD)/run/data
-	@cp $(CPUTEST_INI) $(CTBUILD)/run/cputestgen.ini
+$(CTORACLE)/run/stamp: $(CTORACLE)/gen/cputestgen $(CPUTEST_INI) tools/cputest/generate.sh
+	@rm -rf $(CTORACLE)/run
+	@mkdir -p $(CTORACLE)/run/data
+	@cp $(CPUTEST_INI) $(CTORACLE)/run/cputestgen.ini
 	@echo "  cputest: generating the corpus from $(CPUTEST_INI), one instruction at a time"
-	@set -o pipefail; sh tools/cputest/generate.sh $(CTBUILD)/gen/cputestgen $(CPUTEST_INI) $(CTBUILD)/run \
+	@set -o pipefail; sh tools/cputest/generate.sh $(CTORACLE)/gen/cputestgen $(CPUTEST_INI) $(CTORACLE)/run \
 	  | sed 's/^/  /'
 	@touch $@
 
-cputest: dirs $(CTBUILD)/run/stamp
-	@python3 tools/cputest/convert.py bench $(CTBUILD) $(CTBUILD)/run/data/*/ \
+cputest: dirs $(CTORACLE)/run/stamp
+	@mkdir -p $(CTBUILD)
+	@python3 tools/cputest/convert.py bench $(CTBUILD) $(CTORACLE)/run/data/*/ \
 	    --select "$(CPUTEST_SEL)" --max $(CPUTEST_MAX) | sed 's/^/  /'
 	@iverilog $(IVFLAGS) -I sim/tb -o $(BUILD)/core_cputest_tb.vvp -s core_cputest_tb \
 	    $(RTL) sim/models/*.sv sim/tb/core_cputest_tb.sv \
@@ -854,7 +868,7 @@ $(VIRTUAE): $(VIRTSRC) $(OBUILD)/libuae030.a
 
 $(VIRTBIN): $(VIRTSRC) sim/virt/public.vlt $(OBUILD)/libuae030.a $(RTL)
 	@echo "  virt: building the RTL machine into $(VIRT)/obj (Verilator, alone)"
-	@sh sim/virt/build.sh rtl $(VIRT) > /dev/null
+	@$(VIRTENV) sh sim/virt/build.sh rtl $(VIRT) > /dev/null
 
 $(VGUEST)/vmlinux $(VGUEST)/initramfs.cpio.gz: sim/virt/linux/build.sh sim/virt/linux/rd-virt.config \
             sim/virt/linux/init sim/virt/linux/cpio.list

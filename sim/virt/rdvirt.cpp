@@ -55,6 +55,7 @@ struct Options {
   bool uae_short_frames = false;
   bool accept_ssw_x = true;
   bool align_frames = true;
+  bool swap_frames = true;         // lockstep: the core's frame internals in the oracle's (c8)
   bool accept_fault_an = true;     // lockstep: An of a faulted (An)+/-(An) (c7)       // lockstep: the core's SSW and stage B in the oracle's frame       // lockstep: SSW internal bits in copies (c6)  // lockstep: the oracle stacks $B as the core does
   bool compare_writes = true;
   int maxdiv = 1;
@@ -152,7 +153,8 @@ struct AnPair { int reg; uint32_t rtl, uae, frame; };
 [[maybe_unused]] std::vector<std::string> compare(const CpuRegs &a, const CpuRegs &b,
                                                   bool ssw_x = false, int *accepted = nullptr,
                                                   const std::vector<AnPair> *an_pairs = nullptr,
-                                                  const std::vector<AnPair> *ssw_pairs = nullptr) {
+                                                  const std::vector<AnPair> *ssw_pairs = nullptr,
+                                                  const std::deque<AnPair> *an_old = nullptr) {
   std::vector<std::string> why;
   char s[160];
   auto chk = [&](const char *n, uint64_t x, uint64_t y) {
@@ -165,7 +167,28 @@ struct AnPair { int reg; uint32_t rtl, uae, frame; };
           if (accepted) ++*accepted;
           return;
         }
+      if (an_old)
+        for (const AnPair &p : *an_old)
+          if (p.reg == reg && p.rtl == x && p.uae == y) {
+            if (accepted) ++*accepted;
+            return;
+          }
     }
+    // ... and a copy of one in any data or address register: the kernel's
+    // context switch saves the user stack pointer through D0 (`resume`,
+    // `MOVEC USP,D0`) and restores it through A0.
+    if (x != y && an_pairs && (n[0] == 'D' || n[0] == 'A') && n[1] >= '0' && n[1] <= '7')
+      for (const AnPair &p : *an_pairs)
+        if (p.rtl == x && p.uae == y) {
+          if (accepted) ++*accepted;
+          return;
+        }
+    if (x != y && an_old && (n[0] == 'D' || n[0] == 'A') && n[1] >= '0' && n[1] <= '7')
+      for (const AnPair &p : *an_old)
+        if (p.rtl == x && p.uae == y) {
+          if (accepted) ++*accepted;
+          return;
+        }
     if (x != y && ssw_x && ssw_pairs && (n[0] == 'D' || n[0] == 'A') && n[1] >= '0' && n[1] <= '7' &&
         (x >> 16) == (y >> 16)) {
       for (const AnPair &p : *ssw_pairs)
@@ -472,6 +495,15 @@ int run_lockstep(Options &o, RtlCpu &rtl, Machine &mr, UaeCpu &uae, Machine &mu)
   int ssw_regs = 0;
   uint64_t frames_aligned = 0, an_writes = 0, ssw_writes = 0;
   std::vector<AnPair> an_pairs, ssw_pairs;
+  // An pairs pushed out of `an_pairs` (64, which every oracle write is
+  // checked against) by newer faults, while their task sleeps in its fault:
+  // still accepted in the registers until their frame's RTE, the last 4,096.
+  std::deque<AnPair> an_old;
+  // c8: the oracle's own internal part (+$08 to +$5B) of each long frame it
+  // was given the core's in, keyed by the core's; the last 4,096.
+  std::map<std::string, std::string> frame_own;
+  std::deque<std::string> frame_own_order;
+  uint64_t frames_given = 0, frames_restored = 0;
   mr.step_writes.clear();
   mu.step_writes.clear();
   int ndiv = 0;
@@ -529,6 +561,21 @@ int run_lockstep(Options &o, RtlCpu &rtl, Machine &mr, UaeCpu &uae, Machine &mu)
     uint32_t rte_sp = uae.regs().a[7];
     if (!lvl && uae.next_opcode() == 0x4E73)
       rte_b = rte_sp + 8 <= mu.ram_size && (mu.ram[rte_sp + 6] >> 4) == 0xB;
+    // c8: the frame this RTE pops, wherever it is now (sigreturn rebuilds a
+    // frame from the signal frame's copy), gets the oracle's own internal
+    // words back, which its RTE needs.
+    if (rte_b && !frame_own.empty() && rte_sp + 92 <= mu.ram_size) {
+      auto it = frame_own.find(std::string((const char *)mu.ram + rte_sp + 8, 84));
+      if (it != frame_own.end()) {
+        size_t keep = mu.step_writes.size();
+        for (uint32_t k = 0; k < 84; k += 4) {
+          const uint8_t *b = (const uint8_t *)it->second.data() + k;
+          uae.poke(rte_sp + 8 + k, 4, (uint32_t(b[0]) << 24) | (b[1] << 16) | (b[2] << 8) | b[3]);
+        }
+        mu.step_writes.resize(keep);
+        frames_restored++;
+      }
+    }
     ru = uae.run_until_retire();
     if (rte_b) {
       live_frames.erase(rte_sp);
@@ -536,6 +583,9 @@ int run_lockstep(Options &o, RtlCpu &rtl, Machine &mr, UaeCpu &uae, Machine &mu)
         v->erase(std::remove_if(v->begin(), v->end(),
                                 [&](const AnPair &p) { return p.frame == rte_sp; }),
                  v->end());
+      an_old.erase(std::remove_if(an_old.begin(), an_old.end(),
+                                  [&](const AnPair &p) { return p.frame == rte_sp; }),
+                   an_old.end());
     }
     if (ru == StepResult::Halted) break;
     uint64_t n = rtl.retired();
@@ -553,12 +603,20 @@ int run_lockstep(Options &o, RtlCpu &rtl, Machine &mr, UaeCpu &uae, Machine &mu)
     // A pair is over once the core has completed the interrupted instruction
     // -- its register holds the oracle's value -- whether or not the RTE that
     // ended the fault was seen.
-    an_pairs.erase(std::remove_if(an_pairs.begin(), an_pairs.end(),
-                                  [&](const AnPair &p) {
-                                    uint32_t x = p.reg < 7 ? rtl.regs().a[p.reg] : rtl.regs().usp;
-                                    return x == p.uae;
-                                  }),
-                   an_pairs.end());
+    // Only while that task runs: its supervisor stack is the one the frame is
+    // on (Linux's 8 KB kernel stacks, THREAD_SIZE); another process at the
+    // same place in the same program may hold the oracle's value meanwhile.
+    {
+      const CpuRegs &g = rtl.regs();
+      uint32_t ssp = (g.sr & 0x2000) ? g.a[7] : g.isp;
+      auto done = [&](const AnPair &p) {
+        if (((ssp ^ p.frame) & ~0x1FFFu) != 0) return false;
+        uint32_t x = p.reg < 7 ? g.a[p.reg] : g.usp;
+        return x == p.uae;
+      };
+      an_pairs.erase(std::remove_if(an_pairs.begin(), an_pairs.end(), done), an_pairs.end());
+      an_old.erase(std::remove_if(an_old.begin(), an_old.end(), done), an_old.end());
+    }
     auto note_fault = [&]() {
       if (!(o.accept_fault_an && rtl.took_exception() && uae.last_vector() == 2)) return;
       for (int r = 0; r < 8; r++) {
@@ -568,12 +626,16 @@ int run_lockstep(Options &o, RtlCpu &rtl, Machine &mr, UaeCpu &uae, Machine &mu)
         int32_t d = int32_t(y - x);
         if (d != 0 && d >= -16 && d <= 16) an_pairs.push_back({r, x, y, rtl.regs().a[7]});
       }
-      if (an_pairs.size() > 64) an_pairs.erase(an_pairs.begin(), an_pairs.end() - 64);
+      if (an_pairs.size() > 64) {
+        an_old.insert(an_old.end(), an_pairs.begin(), an_pairs.end() - 64);
+        an_pairs.erase(an_pairs.begin(), an_pairs.end() - 64);
+        while (an_old.size() > 4096) an_old.pop_front();
+      }
     };
     note_fault();
     bool ssw_x = o.accept_ssw_x && !live_frames.empty();
     int ssw_before = ssw_regs;
-    std::vector<std::string> why = compare(rtl.regs(), uae.regs(), ssw_x, &ssw_regs, &an_pairs, &ssw_pairs);
+    std::vector<std::string> why = compare(rtl.regs(), uae.regs(), ssw_x, &ssw_regs, &an_pairs, &ssw_pairs, &an_old);
     // The oracle restarts an instruction a bus fault interrupted from its
     // first word, so it reaches that instruction's own address once more at
     // the boundary after the RTE; the processor resumes it where it stopped
@@ -582,7 +644,7 @@ int run_lockstep(Options &o, RtlCpu &rtl, Machine &mr, UaeCpu &uae, Machine &mu)
       ru = uae.run_until_retire();
       if (ru == StepResult::Halted) break;
       note_fault();
-      why = compare(rtl.regs(), uae.regs(), ssw_x, &ssw_regs, &an_pairs, &ssw_pairs);
+      why = compare(rtl.regs(), uae.regs(), ssw_x, &ssw_regs, &an_pairs, &ssw_pairs, &an_old);
       restarts++;
     }
     // A posted write that faults is taken at whatever microword is running
@@ -595,7 +657,7 @@ int run_lockstep(Options &o, RtlCpu &rtl, Machine &mr, UaeCpu &uae, Machine &mu)
       rr = rtl.run_until_retire();
       if (rr != StepResult::Boundary) break;
       note_fault();
-      why = compare(rtl.regs(), uae.regs(), ssw_x, &ssw_regs, &an_pairs, &ssw_pairs);
+      why = compare(rtl.regs(), uae.regs(), ssw_x, &ssw_regs, &an_pairs, &ssw_pairs, &an_old);
       posted++;
     }
     if (uae.last_vector() == 2 || rtl.took_exception() || uae.last_opcode() == 0x4E73)
@@ -633,6 +695,27 @@ int run_lockstep(Options &o, RtlCpu &rtl, Machine &mr, UaeCpu &uae, Machine &mu)
                          (mu.ram[sp + 0x26] << 8) | mu.ram[sp + 0x27];
           if (chk != ((sr_ & ~0x0E00) | (su & 0x0E00)) || chb != br) poke_fail++;
           frames_aligned++;
+        }
+        // c8: then the whole internal part, +$08 to +$5B, is the core's in
+        // the oracle's frame too, until its RTE (above). The two RAMs agree
+        // through the handler, and through any copy the kernel makes: Linux
+        // copies it to a signal frame and back (setup_frame, sigreturn).
+        if (o.swap_frames) {
+          std::string core((const char *)mr.ram + sp + 8, 84), own((const char *)mu.ram + sp + 8, 84);
+          if (core != own) {
+            size_t keep = mu.step_writes.size();
+            for (uint32_t k = 0; k < 84; k += 4)
+              uae.poke(sp + 8 + k, 4, (uint32_t(mr.ram[sp + 8 + k]) << 24) | (mr.ram[sp + 9 + k] << 16) |
+                                       (mr.ram[sp + 10 + k] << 8) | mr.ram[sp + 11 + k]);
+            mu.step_writes.resize(keep);
+            if (frame_own.emplace(core, own).second) {
+              frame_own_order.push_back(core);
+              if (frame_own_order.size() > 4096) { frame_own.erase(frame_own_order.front()); frame_own_order.pop_front(); }
+            } else {
+              frame_own[core] = own;
+            }
+            frames_given++;
+          }
         }
       }
     }
@@ -744,6 +827,8 @@ int run_lockstep(Options &o, RtlCpu &rtl, Machine &mr, UaeCpu &uae, Machine &mu)
             diff, in_frames, frame_regions.size(), outside);
     for (uint32_t a : out_addr)
       fprintf(stderr, "  differs outside a frame: %08x rtl %02x uae %02x\n", a, mr.ram[a], mu.ram[a]);
+    fprintf(stderr, "[lockstep] frame internals (c8): the core's given to the oracle in %" PRIu64
+            " frames, the oracle's own restored at %" PRIu64 " RTEs\n", frames_given, frames_restored);
     fprintf(stderr, "[lockstep] repeated writes: %" PRIu64 ", %" PRIu64
             " more than 5,000 steps from a fault or a re-run; SSW copies accepted in %" PRIu64
             " steps; oracle frame pokes not read back: %" PRIu64 "\n",
@@ -828,6 +913,7 @@ int main(int argc, char **argv) {
     else if (a == "--strict-ssw") o.accept_ssw_x = false;
     else if (a == "--strict-frames") o.align_frames = false;
     else if (a == "--strict-an") o.accept_fault_an = false;
+    else if (a == "--strict-frame-copies") o.swap_frames = false;
     else if (a == "--window") o.window = strtoull(next().c_str(), nullptr, 0);
 #ifdef RDVIRT_RTL
     else if (a == "--ram-sync") o.rtl.ram_sync = true;

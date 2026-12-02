@@ -75,7 +75,10 @@
 // the caches work in logical addresses; only A31-A0 are physical.
 
 module rd68032_biu #(
-    parameter bit ADDR_HIZ_BETWEEN_CYCLES = 1'b1
+    parameter bit ADDR_HIZ_BETWEEN_CYCLES = 1'b1,
+    // The core runs at clk_core (CORE_DIV = 1 in rd68032_top), not once per bus
+    // clock as in the compatibility mode: see `dw_hold`.
+    parameter bit FULL_RATE = 1'b1
 ) (
     input  logic        clk,    // clk_core
     input  logic        en_r,   // this clk edge is a rising bus-clock edge
@@ -97,6 +100,7 @@ module rd68032_biu #(
     input  logic  [3:0] req_cpuspace,
     input  logic  [7:0] req_cpuaddr,
     input  logic        req_cpfault,
+    input  logic        req_lock,     // RD68032: no prefetch inside a locked run
     input  logic        req_cpuraw,   // MOVES: the address is the request's own
     // A line fill may be requested for this operand: CBREQ is asserted on the
     // cycle that qualifies (UM 7.3.7, 6.1.3.2). The data cache drives it.
@@ -153,6 +157,9 @@ module rd68032_biu #(
     input  logic        req_post,
     output logic        req_taken,
     output logic        post_busy,
+    // RD68032: the posted write outstanding is one the MMU refused, so its
+    // fault is certain and on its way.
+    output logic        post_doom,
     output logic        req_fault_post,
     output logic        req_ack,
     // The request presented is taken on this rising edge, which starts its
@@ -1064,12 +1071,30 @@ module rd68032_biu #(
   // Nor while a write across two pages has its second page's long word still
   // to settle in the cache (`wb_pend`, below): a read hitting it would read
   // what the write is about to change.
+  // RD68032: the data cache captures a write on the bus edge the bus unit
+  // takes it (dc_wr_take) and puts it in its array on the next one, and a
+  // lookup before that has not seen it. RD68031's sequencer cannot present a
+  // read in time to be answered on that next edge; a core at N times the bus
+  // clock can -- a posted write's req_taken comes back within the bus clock,
+  // and the next microword's read of the same long word (MOVE.L x,-(SP); RTS)
+  // would be answered with what the write replaced. So on that edge a read
+  // the cache is looked up for is held back, as rd_block holds one back while
+  // a fill is written, and looked up again on the next.
+  logic dw_hold;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n)    dw_hold <= 1'b0;
+    else if (en_r) dw_hold <= FULL_RATE && dc_wr_take;
+  end
+
   assign hit_take = req_valid && dc_full && !rst_pend_q && !post_flt_end
-                 && !seq_op_busy && !wb_pend;
-  assign rd_block = req_valid && dc_on && !rst_pend_q && bnow_dc;
+                 && !seq_op_busy && !wb_pend && !dw_hold;
+  assign rd_block = req_valid && dc_on && !rst_pend_q && (bnow_dc || dw_hold);
   assign req_bus  = req_valid && !hit_take && !rd_block;
   // Data beats instruction fetch, a held-back read included.
-  assign fetch_go = fetch_valid && !(req_valid && !hit_take);
+  // RD68032: nor inside a locked run the sequencer is still in (req_lock): a
+  // prefetch would negate RMC between two of its cycles.
+  assign fetch_go = fetch_valid && !(req_valid && !hit_take)
+                 && !(rmc_hold && req_lock);
 
   // The cycles that complete a cache entry -- UM 6.1.3.1: "if the port size of
   // the responding device is smaller than 32 bits, the MC68030 executes all
@@ -1736,6 +1761,29 @@ module rd68032_biu #(
   // A continuing operand whose next page needs a search, with the bus idle
   // between its cycles: set it aside, so that the walker can have the engine.
   assign park_now = cont_new && (l1_kind == 2'b10) && bus_is_idle;
+
+  // RD68032: a posted write whose page the MMU refuses is taken straight into
+  // the abort (cyc_abt_now), so its fault is certain from that edge on. The
+  // sequencer lets nothing more retire until it arrives (rd68032_seq,
+  // wait_prev): at N times the bus clock the core would otherwise finish the
+  // instruction after the write, and more, before the bus error is reported,
+  // where RD68031's lands at the latest on the next instruction's first
+  // microword (doc/m13-mismatches.md c1; rd-virt's Linux, __clear_user's
+  // MOVES.L D2,(A0)+ / SUBQ.L #1,D0 at N=2). An external bus error on a
+  // posted write is not foreseen, and lands where it lands, as on RD68031.
+  logic abt_posted;
+  assign abt_posted = take_pk  ? pk_posted
+                    : take_rst ? (rst_post_q || req_post)
+                    : take_req ? req_post
+                    : cont_new && op_posted;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n)
+      post_doom <= 1'b0;
+    else if (en_r && cyc_abt_now && abt_posted)
+      post_doom <= FULL_RATE;
+    else if (!post_busy)
+      post_doom <= 1'b0;
+  end
 
   // ... and at the end of S5. Each candidate's page is compared with the
   // operand's from registers, and only the choice between them waits for the

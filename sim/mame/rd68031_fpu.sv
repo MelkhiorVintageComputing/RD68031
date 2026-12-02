@@ -19,11 +19,20 @@
 // it drives rd68031_top; fpu_cs says an interface-register cycle is on the
 // bus, which the agent leaves to the FPU.
 
+// RD68032's core divider, 1 unless the build says (mk/rd68032.mk).
+`ifndef RD_CORE_DIV
+`define RD_CORE_DIV 1
+`endif
 module rd68031_fpu #(
     parameter int ICACHE_ENTRIES = 64,
     parameter int DCACHE_ENTRIES = 64
 ) (
     input  logic        clk,
+`ifdef RD_VARIANT_32
+    // RD68032 (doc/rd68032.md): the core clock, N times clk; the FPU stays
+    // on clk, the bus clock.
+    input  logic        clk_core,
+`endif
     input  logic        rst_n,
     output logic  [2:0] fc_o,
     output logic        fc_oe,
@@ -87,9 +96,15 @@ module rd68031_fpu #(
       core_d[8*l +: 8] = fpu_d_oe[l] ? fpu_d_o[8*l +: 8] : d_i[8*l +: 8];
   end
 
+`ifdef RD_VARIANT_32
+  rd68032_top #(.N (`RD_N), .CORE_DIV (`RD_CORE_DIV), .ICACHE_ENTRIES (ICACHE_ENTRIES),
+                .DCACHE_ENTRIES (DCACHE_ENTRIES), .COPROCESSOR (1'b1)) u_cpu (
+      .clk_bus (clk), .clk_core (clk_core), .rst_n (rst_n),
+`else
   rd68031_top #(.ICACHE_ENTRIES (ICACHE_ENTRIES), .DCACHE_ENTRIES (DCACHE_ENTRIES),
                 .COPROCESSOR (1'b1)) u_cpu (
       .clk (clk), .rst_n (rst_n),
+`endif
       .fc_o (fc_o), .fc_oe (fc_oe), .a_o (a_o), .a_oe (a_oe),
       .d_i (core_d), .d_o (d_o), .d_oe (d_oe),
       .siz_o (siz_o), .siz_oe (siz_oe),

@@ -32,6 +32,10 @@
 
 `timescale 1ns / 1ps
 
+// RD68032's core divider, 1 unless the build says (mk/rd68032.mk).
+`ifndef RD_CORE_DIV
+`define RD_CORE_DIV 1
+`endif
 // RD68032's second clock, on the instances' port lists.
 `ifdef RD_VARIANT_32
 `define R32_CLK_CORE .clk_core (clk_core),
@@ -88,7 +92,7 @@ module core_m030_sys #(
   assign dbus = oe_mem ? d_mem : 32'bz;
 
 `ifdef RD_VARIANT_32
-  rd68032_top #(.N (`RD_N), .ICACHE_ENTRIES (ICACHE), .DCACHE_ENTRIES (DCACHE),
+  rd68032_top #(.N (`RD_N), .CORE_DIV (`RD_CORE_DIV), .ICACHE_ENTRIES (ICACHE), .DCACHE_ENTRIES (DCACHE),
                 .COPROCESSOR (CP)) dut (
       .clk_bus (clk), .clk_core (clk_core), .rst_n (rst_n),
 `else
@@ -177,10 +181,26 @@ module core_m030_sys #(
        == rd68031_ucode_pkg::U_BUS_WRITE);
   initial clear();
 
+`ifdef RD_COMPAT
   always @(negedge clk) begin
     #(7.5);
     if (rst_n && !done) begin
       clocks = clocks + 1;
+`elsif RD_VARIANT_32
+  // RD68032: the clocks are the bus's; the sequencer retires on core edges.
+  always @(negedge clk) begin
+    #(7.5);
+    if (rst_n && !done) clocks = clocks + 1;
+  end
+  always @(negedge clk_core) begin
+    #(7.5 / `RD_N);
+    if (rst_n && !done) begin
+`else
+  always @(negedge clk) begin
+    #(7.5);
+    if (rst_n && !done) begin
+      clocks = clocks + 1;
+`endif
       if (dut.u_seq.retire && seq_is_write && !dut.u_seq.fault_now) begin
         writes = writes + 1;
         wpath  = (wpath ^ dut.u_seq.req_addr) * 32'h0100_0193;

@@ -65,7 +65,7 @@ module core_status_tb;
     end
   end
 
-  always @(posedge clk)
+  always @(posedge `CCLK)
     if (rst_n && (dut.u_seq.pf_op == rd68031_ucode_pkg::U_PF_FLUSH)) nflush = nflush + 1;
 
   task automatic clear_counts();
@@ -166,7 +166,14 @@ module core_status_tb;
     repeat (40) @(negedge clk);
     $sformat(what, "the spinning BRA refills the pipe every time round (%0d REFILL, %0d boundaries)",
              nrefill, np);
+`ifdef RD_VARIANT_32
+    // RD68032: the core may refill more than once per bus clock, and
+    // REFILL, sampled once per bus clock, shows a run of them as one pulse
+    // (doc/rd68032.md).
+    check(nrefill >= 1 && nrefill <= nflush, what);
+`else
     check(nrefill >= 2 && nrefill == nflush, what);
+`endif
 
     // =====================================================================
     // Trace: STATUS for two clocks at the traced instruction's boundary.

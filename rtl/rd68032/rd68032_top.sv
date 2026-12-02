@@ -8,11 +8,18 @@
 // RD68031's, plus the two clocks: clk_bus, the board's CLK, and clk_core, N times
 // its frequency, rising edges aligned, from the FPGA's PLL.
 //
-// X2, compatibility mode: the bus unit (rd68032_biu) runs on clk_core, single
-// edge, enabled per bus edge by rd68032_phase; the rest of the core is RD68031's,
-// on clk_bus, rising edge only, as there. Every register then changes at the same
-// instant as in RD68031, and the pins are RD68031's, clock for clock. X3 moves the
-// rest of the core onto clk_core.
+// Two speeds (X3, doc/rd68032.md):
+//   - the bus side runs at the bus rate: the bus unit (rd68032_biu) on clk_core,
+//     single edge, enabled per bus edge by rd68032_phase, and the data cache and
+//     the MMU on clk_bus, whose rising edges are clk_core's with en_r -- each as
+//     in RD68031;
+//   - the core side runs at clk_core: the sequencer (rd68032_seq) and the fetch
+//     unit with its instruction cache.
+// The bus side changes state only on bus edges, so what it tells the core side
+// is a level that may last N core clocks. Each event in it is presented for one
+// core clock, the one RD68031's core would have seen it on (`ev_*`, below), and
+// what the core side tells the bus side is either a level held until taken, or
+// is given on a bus edge (rd68032_seq).
 //
 // Note the fully-scoped rd68031_pkg:: references and the plain-vector ports: yosys
 // 0.52 supports neither `import pkg::*` nor user types on ports. See
@@ -21,6 +28,10 @@
 module rd68032_top #(
     // The ratio of clk_core to clk_bus: even, 2 or 4 (doc/rd68032.md).
     parameter int N = 2,
+    // The core side's clock divider: 1, the core at clk_core (X3); or N, the
+    // compatibility mode, the whole core at the bus rate as in RD68031 and its
+    // pins RD68031's edge for edge (X2; the regression doc/rd68032.md keeps).
+    parameter int CORE_DIV = 1,
     // The two caches, each built (any non-zero value: the MC68030's 64 long
     // words, 16 lines of four -- UM 6.1) or built out (zero). A core without
     // them is still fully software compatible -- a cache that never hits is a
@@ -107,8 +118,8 @@ module rd68032_top #(
     output logic        status_n_o  // never three-stated
 );
 
-  // X2: the core outside the bus unit runs at the bus rate, on clk_bus's rising
-  // edges, which are rising edges of clk_core with en_r.
+  // The bus side's clock: the data cache and the MMU, at the bus rate, on
+  // clk_bus's rising edges, which are rising edges of clk_core with en_r.
   wire clk = clk_bus;
 
   // Which core edge is which bus edge.
@@ -117,6 +128,41 @@ module rd68032_top #(
   rd68032_phase #(.N (N)) u_phase (
       .clk_core (clk_core), .clk_bus (clk_bus), .rst_n (rst_n),
       .en_r (en_r), .en_f (en_f), .phase_err (phase_err));
+
+  // ==========================================================================
+  // The bus side's events, as the core side sees them.
+  //
+  // RD68031's core samples the bus unit on each rising bus edge, so it sees an
+  // event once. Here it samples on every core edge, and an event is presented on
+  // one of them:
+  //   - one the bus unit REGISTERS on a rising edge (req_ack, req_taken, the
+  //     faults, fetch_ack, the beats) on the first core edge after it, `p_r`:
+  //     RD68031 sees it on the next rising edge, which is the first edge after
+  //     it there. The core side may then go on before the next bus edge.
+  //   - one the bus unit decides on the rising edge itself (req_start,
+  //     req_last, fetch_last) on that edge, `en_r`: it is about the request
+  //     presented, which that edge takes;
+  //   - one the bus unit registers on a falling edge (req_early) on the rising
+  //     edge after it, `en_r`, as in RD68031: it says the operand ends there.
+  // The data that goes with an event, and the levels (post_busy, mmu_busy,
+  // burst_tail, ...), are presented as they are.
+  // ==========================================================================
+  logic p_r;
+  always_ff @(posedge clk_core or negedge rst_n) begin
+    if (!rst_n) p_r <= 1'b0;
+    else        p_r <= en_r;
+  end
+
+  // CORE_DIV = N, the compatibility mode: the core side on clk_bus, every edge
+  // of which is a rising bus edge, and the bus side's signals as they are --
+  // RD68031's wiring. Constant selects: wires, not muxes.
+  localparam bit FULL = (CORE_DIV == 1);
+  logic clk_c;      // the core side's clock
+  logic ev_r;       // a registered event is presented on this core edge
+  logic ev_e;       // ... and an event of the rising bus edge
+  assign clk_c = FULL ? clk_core : clk_bus;
+  assign ev_r  = FULL ? p_r  : 1'b1;
+  assign ev_e  = FULL ? en_r : 1'b1;
 
   // ==========================================================================
   // Sequencer to bus unit: one request per OPERAND, not per bus cycle.
@@ -138,6 +184,7 @@ module rd68032_top #(
   logic  [7:0] req_cpuaddr;
   logic        req_cpfault;
   logic        req_cpuraw;
+  logic        req_lock;
 
   logic        req_ack;
   logic        req_start;
@@ -298,9 +345,60 @@ module rd68032_top #(
   logic [39:0] dc_data;
   // Posted writes -- doc/checkpoint.md rule 9.
   logic        req_post, req_taken, post_busy, req_fault_post, rst_post;
+  logic        post_doom;      // RD68032: the posted write is refused
 
-  rd68031_seq #(.COPROCESSOR (COPROCESSOR)) u_seq (
-      .clk            (clk),
+  // The events, presented for one core clock -- see p_r above.
+  logic ev_req_ack, ev_req_start, ev_req_last, ev_req_early, ev_req_fault;
+  logic ev_req_fault_wr, ev_req_taken, ev_req_fault_post;
+  logic ev_fetch_ack, ev_fetch_last, ev_fetch_fault, ev_beat_valid, ev_beat_err;
+  assign ev_req_ack        = req_ack        && ev_r;
+  assign ev_req_taken      = req_taken      && ev_r;
+  assign ev_req_fault      = req_fault      && ev_r;
+  assign ev_req_fault_wr   = req_fault_wr   && ev_r;
+  assign ev_req_fault_post = req_fault_post && ev_r;
+  assign ev_fetch_ack      = fetch_ack      && ev_r;
+  assign ev_fetch_fault    = fetch_fault    && ev_r;
+  assign ev_beat_valid     = beat_valid     && ev_r;
+  assign ev_beat_err       = beat_err       && ev_r;
+  assign ev_req_start      = req_start      && ev_e;
+  assign ev_req_last       = req_last       && ev_e;
+  assign ev_fetch_last     = fetch_last     && ev_e;
+  assign ev_req_early      = req_early      && ev_e;
+
+  // STATUS and REFILL (UM 12.7.1). The sequencer reports each event for one
+  // core clock, and the bus unit samples them on falling bus edges: they are
+  // gathered until it does. Several boundaries between two samples show as one
+  // -- the pin cannot show more than one per clock (doc/rd68032.md).
+  //
+  // After the RESET pin the bus unit's falling-edge half leaves its reset on
+  // the first falling edge after the rest (crst_nq in rd68032_biu), and at N=4
+  // the core has reported the start of reset exception processing before it:
+  // a falling edge at which that half is still reset (`crst_f`, the same flop)
+  // does not consume what has been gathered.
+  logic sts_bound_c, sts_pend_c, sts_exc_c, sts_refill_c;
+  logic [3:0] sts_acc;
+  logic       crst_f;
+  always_ff @(posedge clk_core or negedge rst_n) begin
+    if (!rst_n)    crst_f <= 1'b0;
+    else if (en_f) crst_f <= crst;
+  end
+  always_ff @(posedge clk_core or negedge rst_n) begin
+    if (!rst_n)              sts_acc <= 4'd0;
+    else if (en_f && !crst_f) sts_acc <= 4'd0;
+    else                     sts_acc <= sts_acc | {sts_bound_c, sts_pend_c, sts_exc_c, sts_refill_c};
+  end
+  assign sts_bound  = sts_bound_c  || (FULL && sts_acc[3]);
+  assign sts_pend   = sts_pend_c   || (FULL && sts_acc[2]);
+  assign sts_exc    = sts_exc_c    || (FULL && sts_acc[1]);
+  assign sts_refill = sts_refill_c || (FULL && sts_acc[0]);
+
+  // A locked run's hold on the prefetches (rd68032_seq): RD68031 has none.
+  logic req_lock_c;
+  assign req_lock = FULL && req_lock_c;
+
+  rd68032_seq #(.COPROCESSOR (COPROCESSOR), .FULL (FULL)) u_seq (
+      .clk            (clk_c),
+      .bus_edge       (ev_e),
       .rst_n          (rst_n),
       .crst           (crst),
 
@@ -316,18 +414,20 @@ module rd68032_top #(
       .req_cpuaddr    (req_cpuaddr),
       .req_cpfault    (req_cpfault),
       .req_cpuraw     (req_cpuraw),
-      .req_ack        (req_ack),
-      .req_start      (req_start),
-      .req_last       (req_last),
-      .req_early      (req_early),
+      .req_lock       (req_lock_c),
+      .req_ack        (ev_req_ack),
+      .req_start      (ev_req_start),
+      .req_last       (ev_req_last),
+      .req_early      (ev_req_early),
       .req_rdata      (req_rdata),
       .req_end        (req_end),
-      .req_fault      (req_fault),
-      .req_fault_wr   (req_fault_wr),
+      .req_fault      (ev_req_fault),
+      .req_fault_wr   (ev_req_fault_wr),
       .req_post       (req_post),
-      .req_taken      (req_taken),
+      .req_taken      (ev_req_taken),
       .post_busy      (post_busy),
-      .req_fault_post (req_fault_post),
+      .post_doom      (post_doom),
+      .req_fault_post (ev_req_fault_post),
       .req_dsack      (req_dsack),
 
       .flt_addr       (flt_addr),
@@ -398,14 +498,14 @@ module rd68032_top #(
       .reset_busy     (reset_busy),
       .dbf            (dbf),
       .ipend_n_o      (ipend_n_o),
-      .sts_bound      (sts_bound),
-      .sts_pend       (sts_pend),
-      .sts_exc        (sts_exc),
-      .sts_refill     (sts_refill)
+      .sts_bound      (sts_bound_c),
+      .sts_pend       (sts_pend_c),
+      .sts_exc        (sts_exc_c),
+      .sts_refill     (sts_refill_c)
   );
 
   rd68031_ifu #(.ICACHE_ENTRIES (ICACHE_ENTRIES)) u_ifu (
-      .clk            (clk),
+      .clk            (clk_c),
       .rst_n          (core_rst_n),
 
       .pf_op          (pf_op),
@@ -442,15 +542,15 @@ module rd68032_top #(
       .fetch_addr     (fetch_addr),
       .fetch_fc       (fetch_fc),
       .fetch_burst    (fetch_burst),
-      .fetch_ack      (fetch_ack),
-      .fetch_last     (fetch_last),
+      .fetch_ack      (ev_fetch_ack),
+      .fetch_last     (ev_fetch_last),
       .fetch_rdata    (fetch_rdata),
-      .fetch_fault    (fetch_fault),
+      .fetch_fault    (ev_fetch_fault),
       .fetch_ciin     (fetch_ciin),
       .bus_abort      (bus_abort),
 
-      .beat_valid     (beat_valid),
-      .beat_err       (beat_err),
+      .beat_valid     (ev_beat_valid),
+      .beat_err       (ev_beat_err),
       .beat_data      (beat_data),
       .beat_addr      (beat_addr),
       .beat_num       (beat_num),
@@ -530,7 +630,8 @@ module rd68032_top #(
     end
   endgenerate
 
-  rd68032_biu #(.ADDR_HIZ_BETWEEN_CYCLES (ADDR_HIZ_BETWEEN_CYCLES)) u_biu (
+  rd68032_biu #(.ADDR_HIZ_BETWEEN_CYCLES (ADDR_HIZ_BETWEEN_CYCLES),
+                .FULL_RATE (CORE_DIV == 1)) u_biu (
       .clk            (clk_core),
       .en_r           (en_r),
       .en_f           (en_f),
@@ -548,6 +649,7 @@ module rd68032_top #(
       .req_cpuaddr    (req_cpuaddr),
       .req_cpfault    (req_cpfault),
       .req_cpuraw     (req_cpuraw),
+      .req_lock       (req_lock),
       .req_burst      (req_burst),
       .req_dfill      (req_dfill),
       .dc_on          (dc_on),
@@ -576,6 +678,7 @@ module rd68032_top #(
       .req_post       (req_post),
       .req_taken      (req_taken),
       .post_busy      (post_busy),
+      .post_doom      (post_doom),
       .req_fault_post (req_fault_post),
       .req_dsack      (req_dsack),
       .req_ciin       (req_ciin),
