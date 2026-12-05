@@ -5,12 +5,16 @@
 # Quartus analysis and synthesis, and optionally the fit.
 #
 #   quartus_sh -t scripts/quartus.tcl <stage> <build> <top> <family> <part> \
-#              <icache_entries> <coprocessor> <dcache_entries>
+#              <icache_entries> <coprocessor> <dcache_entries> \
+#              [<sdc template> <N> <core period>]
+#
+# The last three are RD68032's (doc/rd68032.md): its two clocks' constraints,
+# its clock ratio and its core period in ns. RD68031 passes none of them.
 #
 # <stage> is "map" (analysis and synthesis, the front-end check) or "fit" (place and
 # route, for a second post-route frequency).
 #
-# Every port but clk is made a virtual pin. This design is a processor core, not a
+# Every port but the clocks is made a virtual pin. This design is a processor core, not a
 # board design; without it Quartus tries to place 137 pins and the fit is about the
 # package rather than the logic, which is also what Vivado's out-of-context mode
 # avoids.
@@ -31,6 +35,9 @@ proc main {} {
     set icache  [lindex $::quartus(args) 5]
     set coproc  [lindex $::quartus(args) 6]
     set dcache  [lindex $::quartus(args) 7]
+    set sdct    [lindex $::quartus(args) 8]
+    set rd_n    [expr {[llength $::quartus(args)] > 9  ? [lindex $::quartus(args) 9]  : 0}]
+    set rd_tc   [expr {[llength $::quartus(args)] > 10 ? [lindex $::quartus(args) 10] : 0}]
 
     set proj $build/$top
 
@@ -40,6 +47,15 @@ proc main {} {
     set here [pwd]
     set rtlf [file join $here $build rtl.f]
     set sdc  [file join $here scripts rd68031.sdc]
+    if {$rd_n > 0} {
+        # The template's periods filled in (scripts/rd68032.sdc).
+        set tb [expr {$rd_tc * $rd_n}]
+        set f [open $sdct r]; set t [read $f]; close $f
+        set t [string map [list @TC@ $rd_tc @HC@ [expr {$rd_tc / 2.0}] \
+                               @TB@ $tb @HB@ [expr {$tb / 2.0}]] $t]
+        set sdc [file join $here $build clocks.sdc]
+        set f [open $sdc w]; puts -nonewline $f $t; close $f
+    }
 
     if {[project_exists $proj]} {
         project_open -revision $top $proj
@@ -65,6 +81,9 @@ proc main {} {
     set_parameter -name ICACHE_ENTRIES $icache
     set_parameter -name COPROCESSOR $coproc
     set_parameter -name DCACHE_ENTRIES $dcache
+    if {$rd_n > 0} {
+        set_parameter -name N $rd_n
+    }
 
     set fp [open $rtlf r]
     foreach f [split [string trim [read $fp]] "\n"] {
@@ -76,7 +95,12 @@ proc main {} {
 
     # Out of context, by hand: everything but the clock becomes a virtual pin.
     set_instance_assignment -name VIRTUAL_PIN ON -to *
-    set_instance_assignment -name VIRTUAL_PIN OFF -to clk
+    if {$rd_n > 0} {
+        set_instance_assignment -name VIRTUAL_PIN OFF -to clk_core
+        set_instance_assignment -name VIRTUAL_PIN OFF -to clk_bus
+    } else {
+        set_instance_assignment -name VIRTUAL_PIN OFF -to clk
+    }
 
     export_assignments
 

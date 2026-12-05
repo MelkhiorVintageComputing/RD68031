@@ -230,6 +230,8 @@ these:
 make VARIANT=rd68032 lint audit sim     # N=2 (build/rd68032-n2)
 make VARIANT=rd68032 N=4 sim            # N=4 (build/rd68032-n4)
 make VARIANT=rd68032 COMPAT=1 sim       # the compatibility mode: RD68031's pins
+make VARIANT=rd68032 impl               # Vivado, the two clocks (PERIOD_CORE=20 ns)
+make VARIANT=rd68032 quartus            # Quartus, Cyclone V, the same two clocks
 python3 tools/fork_diff.py              # RD68031 changes the forks lack
 ```
 

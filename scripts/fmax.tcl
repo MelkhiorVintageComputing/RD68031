@@ -15,7 +15,11 @@
 # period of d * T / r.
 
 proc rd_fmax {{n 4000}} {
-    set period [get_property PERIOD [get_clocks clk]]
+    # RD68031 has one clock, clk. RD68032's bus clock is N times its core
+    # clock and scales with it, so its core clock is the period to scale by.
+    set ck [get_clocks -quiet clk]
+    if {$ck eq ""} { set ck [get_clocks clk_core] }
+    set period [get_property PERIOD $ck]
     set worst 0.0
     set wp {}
     foreach p [get_timing_paths -delay_type max -max_paths $n -nworst 1] {

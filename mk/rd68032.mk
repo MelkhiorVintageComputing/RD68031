@@ -13,7 +13,7 @@
 N ?= 2
 
 # The forked modules, and the RD68031 files they replace; then RD68032's own.
-R32_FORKS := top biu sync dedge_ff seq
+R32_FORKS := top biu sync dedge_ff seq mmu dcache
 R32_NEW   := phase
 R32_SRCS  := $(foreach m,$(R32_FORKS) $(R32_NEW),rtl/rd68032/rd68032_$(m).sv)
 
@@ -51,3 +51,9 @@ endif
 # `make cycles` regenerates its table in a copy of doc/timing-divergences.md in
 # the build directory: RD68031's document keeps RD68031's counts.
 CYCLES_DOC := $(BUILD)/timing-divergences.md
+
+# `make impl`: the two clocks, the core's period in ns (X4's target: 20, a 50 MHz
+# core on a 25 MHz bus at N=2). scripts/rd68032.xdc.
+PERIOD_CORE ?= 20
+IMPLARGS := $(CURDIR)/scripts/rd68032.xdc $(N) $(PERIOD_CORE)
+QUARTUSARGS := scripts/rd68032.sdc $(N) $(PERIOD_CORE)

@@ -22,6 +22,22 @@ set root   [lindex $argv 2]
 set icache [lindex $argv 3]
 set coproc [lindex $argv 4]
 set dcache [lindex $argv 5]
+# RD68032 (doc/rd68032.md): its constraints, its clock ratio and core period.
+# RD68031 passes none of these.
+set xdc    [expr {[llength $argv] > 6 ? [lindex $argv 6] : "$root/scripts/rd68031.xdc"}]
+set rd_n           [expr {[llength $argv] > 7 ? [lindex $argv 7] : 0}]
+set rd_period_core [expr {[llength $argv] > 8 ? [lindex $argv 8] : 0}]
+set extra  {}
+if {$rd_n > 0} {
+    set extra [list -generic N=$rd_n]
+    # The template's periods filled in (scripts/rd68032.xdc).
+    set tc $rd_period_core
+    set tb [expr {$tc * $rd_n}]
+    set f [open $xdc r]; set t [read $f]; close $f
+    set t [string map [list @TC@ $tc @HC@ [expr {$tc / 2.0}] @TB@ $tb @HB@ [expr {$tb / 2.0}]] $t]
+    set xdc [file normalize clocks.xdc]
+    set f [open $xdc w]; puts -nonewline $f $t; close $f
+}
 
 # The host has 15 GB and no swap (CLAUDE.md): never more than four threads.
 set_param general.maxThreads 4
@@ -37,11 +53,11 @@ close $f
 set_msg_config -id "Synth 8-6901" -new_severity ERROR
 
 read_verilog -sv $rtl
-read_xdc $root/scripts/rd68031.xdc
+read_xdc $xdc
 
 synth_design -top $top -part $part -mode out_of_context -flatten_hierarchy none \
              -generic ICACHE_ENTRIES=$icache -generic DCACHE_ENTRIES=$dcache \
-             -generic COPROCESSOR=$coproc
+             -generic COPROCESSOR=$coproc {*}$extra
 opt_design
 place_design
 phys_opt_design

@@ -57,6 +57,10 @@ module rd68032_seq #(
     // Operand request to the bus unit ----------------------------------------
     output logic        req_valid,
     output logic        req_want,     // req_valid but for req_last
+    // RD68032: the request presented after this edge is the one presented
+    // before it -- no microword retires, and no fault is taken, on it. The
+    // top's request register (rd68032_top, X4) trusts its copy only then.
+    output logic        req_same,
     output logic  [2:0] req_kind,
     output logic  [2:0] req_fc,
     output logic [31:0] req_addr,
@@ -2192,9 +2196,24 @@ module rd68032_seq #(
                        && (`UF(MMU) != rd68031_ucode_pkg::U_MMU_PTEST))
                    || `UF(RSTOP)
                    || resumed_q;
-  assign edge_wait  = FULL && edge_order && !bus_req && !bus_edge;
+  // A MOVEC to CACR also waits for its second core clock: its clears are taken
+  // from a register the clock before (cop_q, below), not from the result as
+  // it settles -- that path, through the result to the caches' valid bits, is
+  // longer than a core clock (doc/rd68032.md, X4). The microword stalled, so
+  // that clock's result is its own.
+  logic cacr_order, held_q;
+  assign cacr_order = (`UF(DST) == rd68031_ucode_pkg::U_DST_CREG) && (creg_sel == 12'h002);
+  assign edge_wait  = FULL && edge_order && !bus_req
+                   && (!bus_edge || (cacr_order && !held_q));
 
   assign retire = !stall;
+  assign req_same = !retire && !fault_now;
+
+  // The same microword as on the last core clock, the sequencer having stalled.
+  always_ff @(posedge clk or negedge core_rst_n) begin
+    if (!core_rst_n) held_q <= 1'b0;
+    else             held_q <= req_same;
+  end
 
   // ==========================================================================
   // The MMU -- UM 9.8, rd68031_mmu
@@ -3321,9 +3340,14 @@ module rd68032_seq #(
   logic cacr_wr;
   assign cacr_wr = commit && (`UF(DST) == rd68031_ucode_pkg::U_DST_CREG)
                 && (creg_sel == 12'h002);
-  assign cach_op = cacr_wr ? {y[rd68031_pkg::CACR_CED], y[rd68031_pkg::CACR_CD],
-                              y[rd68031_pkg::CACR_CEI], y[rd68031_pkg::CACR_CI]}
-                           : 4'b0000;
+  logic [3:0] cop_y, cop_q;
+  assign cop_y = {y[rd68031_pkg::CACR_CED], y[rd68031_pkg::CACR_CD],
+                  y[rd68031_pkg::CACR_CEI], y[rd68031_pkg::CACR_CI]};
+  always_ff @(posedge clk or negedge core_rst_n) begin
+    if (!core_rst_n) cop_q <= 4'd0;
+    else             cop_q <= cop_y;
+  end
+  assign cach_op = !cacr_wr ? 4'b0000 : FULL ? cop_q : cop_y;
   // ==========================================================================
   // RTE putting a fault frame back -- UM 8.2.3, doc/ssw.md
   //

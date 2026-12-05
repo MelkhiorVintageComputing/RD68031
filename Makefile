@@ -67,6 +67,11 @@ VARIANT ?= rd68031
 # `make cycles` writes its table into RD68031's document; a variant points this
 # at a copy in its build directory, so that it never rewrites RD68031's.
 CYCLES_DOC := doc/timing-divergences.md
+# `make impl`'s extra arguments: a variant's constraints file, clock ratio and
+# core period. RD68031 passes none.
+IMPLARGS :=
+# ... and `make quartus`'s.
+QUARTUSARGS :=
 ifneq ($(VARIANT),rd68031)
 include mk/$(VARIANT).mk
 endif
@@ -1142,7 +1147,7 @@ impl: dirs
 	@cd $(BUILD) && $(CURDIR)/scripts/vivado.sh -mode batch -nojournal -nolog \
 	    -source $(CURDIR)/scripts/impl.tcl \
 	    -tclargs $(XPART) $(TOP) $(CURDIR) $(ICACHE_ENTRIES) $(COPROCESSOR) $(DCACHE_ENTRIES) \
-	    > impl.log 2>&1; rc=$$?; \
+	    $(IMPLARGS) > impl.log 2>&1; rc=$$?; \
 	  grep -E '^(RD68031|ERROR|CRITICAL WARNING)' impl.log; exit $$rc
 
 # What limits the frequency, with the routes the microcode cannot take excluded
@@ -1185,7 +1190,7 @@ quartus: dirs
 	@printf '%s\n' $(RTL) > $(QBUILD)/rtl.f
 	@set -o pipefail; scripts/altera.sh quartus_sh -t scripts/quartus.tcl fit \
 	    $(QBUILD) $(TOP) $(AFAMILY) $(APART) $(ICACHE_ENTRIES) $(COPROCESSOR) $(DCACHE_ENTRIES) \
-	    > $(QBUILD)/fit.log 2>&1 || { grep -E '^QUARTUS|Error' $(QBUILD)/fit.log | head; exit 1; }
+	    $(QUARTUSARGS) > $(QBUILD)/fit.log 2>&1 || { grep -E '^QUARTUS|Error' $(QBUILD)/fit.log | head; exit 1; }
 	@if grep -q 'Warning (10236)' $(QBUILD)/fit.log; then \
 	    echo "FAIL: quartus found an implicit net"; exit 1; fi
 	@grep -E '^QUARTUS' $(QBUILD)/fit.log

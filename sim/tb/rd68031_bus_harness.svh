@@ -183,6 +183,7 @@ rd68032_phase #(.N (`RD_N)) u_r32_phase (
     .en_r (r32_en_r), .en_f (r32_en_f), .phase_err (r32_phase_err));
 rd68032_biu dut (
     .clk (clk_core), .en_r (r32_en_r), .en_f (r32_en_f), .rst_n (rst_n),
+    .req_ainc (req_addr[31:2] + 30'd1),
 `else
 rd68031_biu dut (
     .clk (clk), .rst_n (rst_n),

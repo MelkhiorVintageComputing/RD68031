@@ -266,6 +266,7 @@ module rd68032_top #(
   logic  [3:0] cach_op;        // {CED, CD, CEI, CI}, pulsed by the MOVEC that sets them
   logic        cdis_sync_n;
 
+
   // ==========================================================================
   // Status
   // ==========================================================================
@@ -287,6 +288,7 @@ module rd68032_top #(
   logic        crst;
   logic        core_rst_n;
   assign core_rst_n = rst_n && !crst;
+
   logic        sts_bound, sts_pend, sts_exc, sts_refill;   // UM 12.7.1
   logic        mmudis_sync_n;
 
@@ -394,6 +396,7 @@ module rd68032_top #(
 
   // A locked run's hold on the prefetches (rd68032_seq): RD68031 has none.
   logic req_lock_c;
+  logic req_same;     // RD68032 (X4): the request register's, below
   assign req_lock = FULL && req_lock_c;
 
   rd68032_seq #(.COPROCESSOR (COPROCESSOR), .FULL (FULL)) u_seq (
@@ -404,6 +407,7 @@ module rd68032_top #(
 
       .req_valid      (req_valid),
       .req_want       (req_want),
+      .req_same       (req_same),
       .req_kind       (req_kind),
       .req_fc         (req_fc),
       .req_addr       (req_addr),
@@ -560,14 +564,127 @@ module rd68032_top #(
   );
 
   // ==========================================================================
+  // RD68032 (X4): the request register. The sequencer's request comes out of
+  // the microword and its effective address, and the bus unit's lookup of it
+  // -- the data cache, then the ATC -- and its decision to take it do not all
+  // fit in one core clock after that. So the bus unit and the data cache see
+  // the request as it was presented in the clock before (`b_req_*`), which is
+  // the request presented now whenever no microword retired and no fault was
+  // taken on the edge between (req_same). Otherwise the copy is the previous
+  // microword's and is not presented at all; the request is then taken one
+  // core clock later than it could have been -- doc/rd68032.md, X4.
+  //
+  // Whether it is still wanted is the sequencer's own word, now: a request
+  // is withdrawn in the very clock its acknowledge, its taking or a fault is
+  // presented (rd68032_seq, req_want), and the copy is a clock old. That is
+  // the end of the decision, never the lookup: the lookup's `req_want` is
+  // from registers only, and the bus unit takes nothing else on a clock its
+  // lookup was the sequencer's (rd68032_biu, FULL_RATE).
+  //
+  // In the compatibility mode the request goes straight through, RD68031's
+  // wiring.
+  // ==========================================================================
+  logic        b_req_valid, b_req_want;
+  logic  [2:0] b_req_kind, b_req_fc, b_req_bytes;
+  logic [31:0] b_req_addr;
+  logic [31:2] b_req_ainc;     // its next long word, for a lookup across a line
+  logic [39:0] b_req_wdata;
+  logic        b_req_rmc, b_req_cpfault, b_req_cpuraw, b_req_lock, b_req_post;
+  logic  [3:0] b_req_cpuspace;
+  logic  [7:0] b_req_cpuaddr;
+  generate
+    if (FULL) begin : g_rq
+      logic        rq_want;     // wanted, and the request presented now
+      logic  [2:0] rq_kind, rq_fc, rq_bytes;
+      logic [31:0] rq_addr;
+      logic [31:2] rq_ainc;
+      logic [39:0] rq_wdata;
+      logic        rq_rmc, rq_cpfault, rq_cpuraw, rq_lock, rq_post;
+      logic  [3:0] rq_cpuspace;
+      logic  [7:0] rq_cpuaddr;
+      always_ff @(posedge clk_core or negedge core_rst_n) begin
+        if (!core_rst_n) begin
+          rq_want     <= 1'b0;
+          rq_kind     <= 3'd0;
+          rq_fc       <= 3'd0;
+          rq_bytes    <= 3'd0;
+          rq_addr     <= 32'd0;
+          rq_ainc     <= 30'd0;
+          rq_wdata    <= 40'd0;
+          rq_rmc      <= 1'b0;
+          rq_cpfault  <= 1'b0;
+          rq_cpuraw   <= 1'b0;
+          rq_lock     <= 1'b0;
+          rq_post     <= 1'b0;
+          rq_cpuspace <= 4'd0;
+          rq_cpuaddr  <= 8'd0;
+        end else begin
+          rq_want     <= req_want && req_same;
+          rq_kind     <= req_kind;
+          rq_fc       <= req_fc;
+          rq_bytes    <= req_bytes;
+          rq_addr     <= req_addr;
+          rq_ainc     <= req_addr[31:2] + 30'd1;
+          rq_wdata    <= req_wdata;
+          rq_rmc      <= req_rmc;
+          rq_cpfault  <= req_cpfault;
+          rq_cpuraw   <= req_cpuraw;
+          rq_lock     <= req_lock;
+          rq_post     <= req_post;
+          rq_cpuspace <= req_cpuspace;
+          rq_cpuaddr  <= req_cpuaddr;
+        end
+      end
+      assign b_req_want     = rq_want;
+      // The sequencer's req_valid, req_want && !ev_req_last, formed here: the
+      // lookahead then reaches the bus unit's take without a trip through the
+      // sequencer, the take path's tightest stretch (doc/rd68032.md, X4).
+      assign b_req_valid    = rq_want && req_want && !ev_req_last;
+      logic unused_rq;   // req_valid is the harness's probe here
+      assign unused_rq = &{1'b1, req_valid};
+      assign b_req_kind     = rq_kind;
+      assign b_req_fc       = rq_fc;
+      assign b_req_bytes    = rq_bytes;
+      assign b_req_addr     = rq_addr;
+      assign b_req_ainc     = rq_ainc;
+      assign b_req_wdata    = rq_wdata;
+      assign b_req_rmc      = rq_rmc;
+      assign b_req_cpfault  = rq_cpfault;
+      assign b_req_cpuraw   = rq_cpuraw;
+      assign b_req_lock     = rq_lock;
+      assign b_req_post     = rq_post;
+      assign b_req_cpuspace = rq_cpuspace;
+      assign b_req_cpuaddr  = rq_cpuaddr;
+    end else begin : g_norq
+      assign b_req_want     = req_want;
+      assign b_req_valid    = req_valid;
+      assign b_req_kind     = req_kind;
+      assign b_req_fc       = req_fc;
+      assign b_req_bytes    = req_bytes;
+      assign b_req_addr     = req_addr;
+      assign b_req_ainc     = req_addr[31:2] + 30'd1;
+      assign b_req_wdata    = req_wdata;
+      assign b_req_rmc      = req_rmc;
+      assign b_req_cpfault  = req_cpfault;
+      assign b_req_cpuraw   = req_cpuraw;
+      assign b_req_lock     = req_lock;
+      assign b_req_post     = req_post;
+      assign b_req_cpuspace = req_cpuspace;
+      assign b_req_cpuaddr  = req_cpuaddr;
+      logic unused_norq;
+      assign unused_norq = &{1'b1, req_same};
+    end
+  endgenerate
+
+  // ==========================================================================
   // The data cache -- UM 6.1.2. It looks up the request the sequencer is
   // presenting, and the bus unit acts on what it says.
   // ==========================================================================
   generate
     if (DCACHE_ENTRIES > 0) begin : g_dcache
       logic dc_read;
-      assign dc_read = (req_kind != rd68031_pkg::CT_WRITE);
-      rd68031_dcache u_dcache (
+      assign dc_read = (b_req_kind != rd68031_pkg::CT_WRITE);
+      rd68032_dcache #(.LATE (FULL)) u_dcache (
           .clk         (clk),
           .rst_n       (core_rst_n),
           .cacr        (cacr),
@@ -578,12 +695,12 @@ module rd68032_top #(
           .wr_xpage    (dc_xpage),
           .wb_go       (dc_wb_go),
           .wb_drop     (dc_wb_drop),
-          .lk_addr     (req_addr),
-          .lk_fc       (req_fc),
-          .lk_bytes    (req_bytes),
+          .lk_addr     (b_req_addr),
+          .lk_fc       (b_req_fc),
+          .lk_bytes    (b_req_bytes),
           .lk_read     (dc_read),
-          .lk_rmc      (req_rmc),
-          .lk_wdata    (req_wdata),
+          .lk_rmc      (b_req_rmc),
+          .lk_wdata    (b_req_wdata),
           .lk_on       (dc_on),
           .lk_span     (dc_span),
           .lk_hit_a    (dc_hit_a),
@@ -637,19 +754,20 @@ module rd68032_top #(
       .en_f           (en_f),
       .rst_n          (rst_n),
 
-      .req_valid      (req_valid),
-      .req_want       (req_want),
-      .req_kind       (req_kind),
-      .req_fc         (req_fc),
-      .req_addr       (req_addr),
-      .req_bytes      (req_bytes),
-      .req_wdata      (req_wdata),
-      .req_rmc        (req_rmc),
-      .req_cpuspace   (req_cpuspace),
-      .req_cpuaddr    (req_cpuaddr),
-      .req_cpfault    (req_cpfault),
-      .req_cpuraw     (req_cpuraw),
-      .req_lock       (req_lock),
+      .req_valid      (b_req_valid),
+      .req_want       (b_req_want),
+      .req_kind       (b_req_kind),
+      .req_fc         (b_req_fc),
+      .req_addr       (b_req_addr),
+      .req_ainc       (b_req_ainc),
+      .req_bytes      (b_req_bytes),
+      .req_wdata      (b_req_wdata),
+      .req_rmc        (b_req_rmc),
+      .req_cpuspace   (b_req_cpuspace),
+      .req_cpuaddr    (b_req_cpuaddr),
+      .req_cpfault    (b_req_cpfault),
+      .req_cpuraw     (b_req_cpuraw),
+      .req_lock       (b_req_lock),
       .req_burst      (req_burst),
       .req_dfill      (req_dfill),
       .dc_on          (dc_on),
@@ -675,7 +793,7 @@ module rd68032_top #(
       .req_end        (req_end),
       .req_fault      (req_fault),
       .req_fault_wr   (req_fault_wr),
-      .req_post       (req_post),
+      .req_post       (b_req_post),
       .req_taken      (req_taken),
       .post_busy      (post_busy),
       .post_doom      (post_doom),
@@ -801,7 +919,7 @@ module rd68032_top #(
       .refill_n_o     (refill_n_o),  .status_n_o (status_n_o)
   );
 
-  rd68031_mmu u_mmu (
+  rd68032_mmu #(.LATE (FULL)) u_mmu (
       .clk            (clk),
       .rst_n          (rst_n),
       .crst           (crst),

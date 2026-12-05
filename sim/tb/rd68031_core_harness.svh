@@ -364,6 +364,28 @@ always @(posedge dut.phase_err) begin
   $display("  FAIL: RD68032 phase_err: a bus half period was not N/2 core clocks");
 end
 
+// X4: the bus unit's nx_s0 and nx_abt, its start decision written with the
+// ATC's answer last, are st_p_nxt's S0 and ABT on every core clock (sampled
+// mid-clock, settled).
+always @(negedge clk_core) begin
+  if (rst_n && ((dut.u_biu.nx_s0 !== (dut.u_biu.st_p_nxt == rd68031_pkg::ST_S0))
+                || (dut.u_biu.nx_abt !== (dut.u_biu.st_p_nxt == rd68031_pkg::ST_ABT)))) begin
+    fails = fails + 1;
+    $display("  FAIL: RD68032: nx_s0/nx_abt %b%b against st_p_nxt %0d at %0t",
+             dut.u_biu.nx_s0, dut.u_biu.nx_abt, dut.u_biu.st_p_nxt, $time);
+  end
+end
+
+// X4: the data cache settles a write's second page on the edge after
+// dc_wb_go, from the write it captured (rd68032_dcache, LATE). No write is
+// taken on dc_wb_go's edge, so the captured write is still that one.
+always @(posedge dut.clk) begin
+  if (rst_n && dut.dc_wb_go && dut.dc_wr_take) begin
+    fails = fails + 1;
+    $display("  FAIL: RD68032: a write taken on dc_wb_go's edge at %0t", $time);
+  end
+end
+
 `endif
 task automatic check(input bit ok, input string what);
   checks = checks + 1;

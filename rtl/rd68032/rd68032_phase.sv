@@ -30,6 +30,14 @@
 // registers do when rst_n rises with their clock. Released between two bus
 // edges, the first bus half period is mislabelled and phase_err says so.
 //
+// The enables are REGISTERS, on the rising edge of clk_core (X4): they fan out
+// to every flop of the bus unit, and taken straight from the falling-edge
+// samples they gave each of those a half core clock to settle in. So the
+// sample before an edge predicts the edge after it: one edge further than the
+// sample itself says, and registered on the edge between. In consequence the
+// enables start one core edge later after rst_n than the samples allow; that
+// edge is in the bus unit's reset state in RD68031 as well.
+//
 // phase_err: a run that was not N/2 samples long. Nothing in the design reads it;
 // the testbenches check that it never rises.
 
@@ -71,7 +79,21 @@ module rd68032_phase #(
     end
   end
 
-  assign en_r = !first && !samp && (run == HALF);
-  assign en_f = !first &&  samp && (run == HALF);
+  // The edge after the coming one. With N=2 every core edge is a bus edge,
+  // and the one after a falling edge is rising; otherwise the coming edge is
+  // the last but one of the run.
+  logic r_nx, f_nx;
+  assign r_nx = (HALF == 4'd1) ? ( samp && (run == HALF)) : (!samp && (run == HALF - 4'd1));
+  assign f_nx = (HALF == 4'd1) ? (!samp && (run == HALF)) : ( samp && (run == HALF - 4'd1));
+
+  always_ff @(posedge clk_core or negedge rst_n) begin
+    if (!rst_n) begin
+      en_r <= 1'b0;
+      en_f <= 1'b0;
+    end else begin
+      en_r <= !first && r_nx;
+      en_f <= !first && f_nx;
+    end
+  end
 
 endmodule

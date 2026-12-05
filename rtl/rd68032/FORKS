@@ -8,3 +8,5 @@ biu        rtl/rd68031_biu.sv        a70a80b
 sync       rtl/rd68031_sync.sv       a70a80b
 dedge_ff   rtl/rd68031_dedge_ff.sv   a70a80b
 seq        rtl/rd68031_seq.sv        2e93dd1
+mmu        rtl/rd68031_mmu.sv        33070f2
+dcache     rtl/rd68031_dcache.sv     33070f2

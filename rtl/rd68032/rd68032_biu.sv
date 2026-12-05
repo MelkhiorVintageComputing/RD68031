@@ -94,6 +94,7 @@ module rd68032_biu #(
     input  logic  [2:0] req_kind,
     input  logic  [2:0] req_fc,
     input  logic [31:0] req_addr,
+    input  logic [31:2] req_ainc,     // req_addr's next long word (full rate: registered with it)
     input  logic  [2:0] req_bytes,
     input  logic [39:0] req_wdata,
     input  logic        req_rmc,
@@ -805,6 +806,30 @@ module rd68032_biu #(
     end
   end
 
+  // RD68032 (X4): whether this edge starts a cycle (S0) or an abort (ABT),
+  // as st_p_nxt says, but written so that the ATC's answer comes last. The
+  // lookup is the longest thing in front of these, and everything it feeds
+  // -- the take, the data cache's write, the ATC's history -- waited for the
+  // case above to be decided on it. A cycle starts only from the retry, from
+  // a halt, from idle, and on the edge that ends S5, the last three by
+  // start_ok, whose only part from the ATC is xl_wait; and an abort where the
+  // ATC refuses (cyc_abt_now). The harness checks the two against st_p_nxt
+  // on every edge (rd68031_core_harness.svh). In the compatibility mode they
+  // are st_p_nxt's.
+  logic nx_s0, nx_abt;
+  logic nx_retry, nx_arm, nx_pre;
+  assign nx_retry = (st_p == rd68031_pkg::ST_RETRY) && retry_clear && !arb_t_of(arb_nxt);
+  assign nx_arm   = (st_p == rd68031_pkg::ST_HALT)
+                 || ((st_p != rd68031_pkg::ST_RETRY)
+                     && ((st_n == rd68031_pkg::ST_IDLE)
+                         || ((st_n == rd68031_pkg::ST_S5) && !term_rty && !term_hlt)));
+  assign nx_pre   = nx_arm && want_cycle && halt_sync_n && !arb_t_of(arb_nxt) && !s5_cross;
+  assign nx_s0    = FULL_RATE ? (nx_retry || (nx_pre && !xl_wait
+                                              && !cyc_abt_now))
+                              : (st_p_nxt == rd68031_pkg::ST_S0);
+  assign nx_abt   = FULL_RATE ? (nx_pre && cyc_abt_now)
+                              : (st_p_nxt == rd68031_pkg::ST_ABT);
+
   // ---------------------------------------------------------------------------
   // The arbiter's next state -- UM figure 7-61, all seven states
   //
@@ -1085,16 +1110,42 @@ module rd68032_biu #(
     if (!rst_n)    dw_hold <= 1'b0;
     else if (en_r) dw_hold <= FULL_RATE && dc_wr_take;
   end
+  // X4: the second long word of a write across two pages settles on the edge
+  // after dc_wb_go or dc_wb_drop, not on theirs (rd68032_dcache, LATE), and
+  // a read is held back on that edge the same way.
+  logic wb_hold;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n)    wb_hold <= 1'b0;
+    else if (en_r) wb_hold <= FULL_RATE && (dc_wb_go || dc_wb_drop);
+  end
 
   assign hit_take = req_valid && dc_full && !rst_pend_q && !post_flt_end
-                 && !seq_op_busy && !wb_pend && !dw_hold;
-  assign rd_block = req_valid && dc_on && !rst_pend_q && (bnow_dc || dw_hold);
-  assign req_bus  = req_valid && !hit_take && !rd_block;
+                 && !seq_op_busy && !wb_pend && !dw_hold && !wb_hold;
+  assign rd_block = req_valid && dc_on && !rst_pend_q && (bnow_dc || dw_hold || wb_hold);
+  // RD68032 (X4): the ATC is looked up for the request without waiting for
+  // the data cache's answer (`lk_*`, below). An operand whose first long word
+  // hits starts its cycles at its second; that is in the page the lookup was
+  // made for unless the request's address is in the last long word of a
+  // 256-byte block -- a page is at least that. There the lookup is made for
+  // whichever of the two the data cache said on the clock before (`pa_x_q`),
+  // and when that is not what it says now the request waits a clock, to be
+  // looked up for the right one.
+  logic pa_near, pa_x_q, pa_mis;
+  assign pa_near = FULL_RATE && (req_addr[7:2] == 6'h3F);
+  assign pa_mis  = pa_near && (dc_pa != pa_x_q);
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) pa_x_q <= 1'b0;
+    else        pa_x_q <= pa_near && dc_pa;
+  end
+  assign req_bus  = req_valid && !hit_take && !rd_block && !pa_mis;
   // Data beats instruction fetch, a held-back read included.
   // RD68032: nor inside a locked run the sequencer is still in (req_lock): a
   // prefetch would negate RMC between two of its cycles.
+  // RD68032 (X4): nor on a clock the lookup was the sequencer's request's
+  // (`lk_seq`, below), which it is whether or not the data cache holds it.
+  logic lk_seq;
   assign fetch_go = fetch_valid && !(req_valid && !hit_take)
-                 && !(rmc_hold && req_lock);
+                 && !(rmc_hold && req_lock) && !lk_seq;
 
   // The cycles that complete a cache entry -- UM 6.1.3.1: "if the port size of
   // the responding device is smaller than 32 bits, the MC68030 executes all
@@ -1457,7 +1508,14 @@ module rd68032_biu #(
   // And nothing new is taken on the edge a posted write ends in a bus error.
   // The sequencer is about to take the fault at whatever microword it is on,
   // and a request that microword had presented must not run.
-  assign rst_self     = rst_pend_q && rst_post_q && (rst_bytes != 3'd0);
+  // RD68032 (X4): whether RTE's operand has bytes left, from a register: the
+  // sequencer's frame registers it is made from are written while RTE reads
+  // its frame, before the operand is handed back (rst_op_valid), and not
+  // again while it is pending. Read here it chose the lookup's address,
+  // ahead of the ATC and the take.
+  logic rst_nz_q, rst_nz;
+  assign rst_nz       = FULL_RATE ? rst_nz_q : (rst_bytes != 3'd0);
+  assign rst_self     = rst_pend_q && rst_post_q && rst_nz;
   assign post_flt_end = op_finishing && op_posted && term_err;
   // The table walker's operands outrank everything, and while a search is
   // under way nothing else is taken.
@@ -1475,7 +1533,7 @@ module rd68032_biu #(
   assign sel_tw     = tw_valid;
   assign sel_pk     = pk_valid && !mmu_busy;
   assign sel_rst    = rst_pend_q && !mmu_busy && !pk_valid
-                   && (req_valid || rst_post_q) && (rst_bytes != 3'd0);
+                   && (req_valid || rst_post_q) && rst_nz;
   assign sel_req    = !rst_pend_q && !mmu_busy && !pk_valid && req_bus;
   assign sel_fetch  = fetch_go && !mmu_busy && !pk_valid && !rst_self;
   assign take_ok    = !op_continuing && !post_flt_end;
@@ -1499,16 +1557,22 @@ module rd68032_biu #(
   // a prefetch too, so on that edge nothing the lookup would choose after
   // the walker, the operand set aside or RTE's is taken: rd_block, which
   // reads the falling-edge state, need not choose.
-  assign req_bus_lk  = req_lk && !hit_lk;
+  // RD68032 (X4): the lookup does not wait for the data cache either. The
+  // request is looked up whether or not it hits (the copy the bus unit sees
+  // is a register, rd68032_top, and the data cache's answer would put its
+  // lookup back in front of the ATC's), and on that clock nothing else is
+  // taken (`lk_seq`, fetch_go).
+  assign req_bus_lk  = req_lk && (FULL_RATE || !hit_lk);
+  assign lk_seq      = FULL_RATE && req_lk;
   assign lk_pk       = sel_pk;
   assign lk_rst      = rst_pend_q && !mmu_busy && !pk_valid
-                    && (req_lk || rst_post_q) && (rst_bytes != 3'd0);
+                    && (req_lk || rst_post_q) && rst_nz;
   assign lk_req      = !rst_pend_q && !mmu_busy && !pk_valid && req_bus_lk;
   assign take_tw    = take_ok && sel_tw;
   assign take_pk    = take_ok && sel_pk;
   assign take_rst   = take_ok && sel_rst;
-  assign req_start  = take_req && (st_p_nxt == rd68031_pkg::ST_S0);
-  assign dc_wr_take = take_req && (st_p_nxt == rd68031_pkg::ST_S0)
+  assign req_start  = take_req && nx_s0;
+  assign dc_wr_take = take_req && nx_s0
                    && (req_kind == rd68031_pkg::CT_WRITE);
   assign take_req   = take_ok && sel_req;
   assign take_fetch = take_ok && sel_fetch;
@@ -1569,6 +1633,7 @@ module rd68032_biu #(
   //   - the operand under way from its registers (`rg_*`): after an idle
   //     clock, a retry or a halt.
   logic [31:0] cn_addr;
+  logic [31:0] cn_laddr;     // RD68032 (X4): the address the lookup is made for
   logic  [2:0] cn_rem;
   logic  [2:0] cn_fc;
   logic        cn_rw, cn_rmc, cn_burst;
@@ -1623,6 +1688,25 @@ module rd68032_biu #(
       cn_burst = fetch_burst;
     end
   end
+
+  // RD68032 (X4): the address the lookup is made for -- cn_addr's choice,
+  // made again without the data cache: the sequencer's operand is looked up
+  // at its own address, or at its second long word's when the data cache
+  // held its first on the clock before (pa_x_q), the same page as cn_addr's
+  // whenever it is taken (pa_mis, above). In the compatibility mode it is
+  // cn_addr.
+  logic [31:0] lk_req_addr;
+  always_comb begin
+    if ((req_fc == rd68031_pkg::FC_CPU) && !req_cpuraw) lk_req_addr = cpu_space_addr;
+    else if (pa_x_q)                 lk_req_addr = {req_ainc, 2'b00};
+    else                             lk_req_addr = req_addr;
+  end
+  assign cn_laddr = !FULL_RATE ? cn_addr
+                  : lk_tw  ? tw_addr
+                  : lk_pk  ? pk_addr
+                  : lk_rst ? rst_addr
+                  : lk_req ? lk_req_addr
+                  :          {fetch_addr[31:2], 2'b00};
 
   // Re-entering S0 other than at the end of S5 -- after an idle clock (the one
   // a cycle entering a new page waits, below), a retry (UM 7.5.2, "retries the
@@ -1748,7 +1832,7 @@ module rd68032_biu #(
   assign lk_cont  = op_active && ((st_p == rd68031_pkg::ST_IDLE)
                                   || (st_p == rd68031_pkg::ST_HALT)
                                   || (st_p == rd68031_pkg::ST_RETRY));
-  assign l1_addr  = lk_cont ? rg_addr : cn_addr;
+  assign l1_addr  = lk_cont ? rg_addr : cn_laddr;
   assign l_fc     = lk_cont ? op_fc   : cn_fc;
   assign l_rw     = lk_cont ? op_rw   : cn_rw;
   assign l_rmc    = lk_cont ? op_rmc  : cn_rmc;
@@ -1832,8 +1916,8 @@ module rd68032_biu #(
   assign wq_fc      = l_fc;
   assign wq_wr      = !l_rw || l_rmc;
   // The MMU's replacement history: the entries this operand used.
-  assign l_take     = xl_new && ((st_p_nxt == rd68031_pkg::ST_S0)
-                                 || (st_p_nxt == rd68031_pkg::ST_ABT));
+  assign l_take     = xl_new && (nx_s0
+                                 || nx_abt);
 
   // MMUDIS as the MMU sees it: held from the edge an operand is taken to the
   // edge it finishes, including while it is set aside -- UM 9.2.3, "the
@@ -1919,13 +2003,13 @@ module rd68032_biu #(
   // or, if the operand ends before it gets there, as it ends.
   logic wb_at, wb_end;
   assign wb_at      = wb_pend && (cont_new || take_pk || s5_xid)
-                   && ((st_p_nxt == rd68031_pkg::ST_S0) || (st_p_nxt == rd68031_pkg::ST_ABT));
+                   && (nx_s0 || nx_abt);
   // The table walker's operands run while the write is set aside, and their
   // ends are not its end.
   assign wb_end     = wb_pend && !wb_at && beat_end && op_active && op_finishing
                    && !op_istw;
-  assign dc_wb_go   = wb_at && (st_p_nxt == rd68031_pkg::ST_S0) && (s5_xid || !l1_ci);
-  assign dc_wb_drop = (wb_at && (st_p_nxt == rd68031_pkg::ST_ABT)) || wb_end;
+  assign dc_wb_go   = wb_at && nx_s0 && (s5_xid || !l1_ci);
+  assign dc_wb_drop = (wb_at && nx_abt) || wb_end;
 
   // A faulted operand finishes too: the requester has to be unstalled either way,
   // and req_fault is what tells it which happened.
@@ -2063,6 +2147,7 @@ module rd68032_biu #(
       req_end_q  <= rd68031_pkg::CE_NONE;
       req_ciin   <= 1'b0;
       rst_pend_q <= 1'b0;
+      rst_nz_q   <= 1'b0;
       rst_post_q <= 1'b0;
       op_posted  <= 1'b0;
       req_taken  <= 1'b0;
@@ -2104,6 +2189,7 @@ module rd68032_biu #(
       if (rst_op_valid) begin
         rst_pend_q <= 1'b1;
         rst_post_q <= rst_post;
+        rst_nz_q   <= rst_bytes != 3'd0;
       // Taken, it is the operand engine's -- and it is taken as much when the
       // MMU refuses its page (ST_ABT) as when its cycle starts. UM 8.2.3: a
       // rerun that faults again is an ordinary bus error, with a new frame.
@@ -2112,8 +2198,8 @@ module rd68032_biu #(
       // presented, the fault entry's own first frame write -- faulted again
       // inside the exception processing, and halted the processor on a double
       // bus fault. SunOS's first user-stack growth found it (doc/bugs-found.md).
-      end else if (take_rst && ((st_p_nxt == rd68031_pkg::ST_S0)
-                                || (st_p_nxt == rd68031_pkg::ST_ABT)))
+      end else if (take_rst && (nx_s0
+                                || nx_abt))
         rst_pend_q <= 1'b0;
       else if (rst_done) begin
         rst_pend_q <= 1'b0;
@@ -2144,8 +2230,8 @@ module rd68032_biu #(
       // ECS and OCS from the rising edge entering S0 (specification 6A); write
       // data from the rising edge entering S2 to the one that ends S5 (UM 7.3.2
       // state 2, specification 23). cyc_rw is already this cycle's at S2.
-      ecs_q <= (st_p_nxt == rd68031_pkg::ST_S0);
-      ocs_q <= (st_p_nxt == rd68031_pkg::ST_S0) && first_now;
+      ecs_q <= nx_s0;
+      ocs_q <= nx_s0 && first_now;
       doe_q <= !cyc_rw && ((st_p_nxt == rd68031_pkg::ST_S2)
                            || (st_p_nxt == rd68031_pkg::ST_S4)
                            || (st_p_nxt == rd68031_pkg::ST_WH));
@@ -2156,7 +2242,7 @@ module rd68032_biu #(
       // latched with it. A cycle DSACKx is ending has its CIIN latched "on the
       // rising edge of bus cycle state 4" (UM 7.2.9). CIIN "is ignored during
       // write cycles" (UM 5.7.1).
-      if (st_p_nxt == rd68031_pkg::ST_S0) begin
+      if (nx_s0) begin
         sterm_q <= 1'b0;
         cback_q <= 1'b0;
         ciin_q  <= 1'b0;
@@ -2257,10 +2343,10 @@ module rd68032_biu #(
       // after the one above in the same edge when a cycle follows immediately,
       // which is why next_addr and next_rem are written to see the post-transfer
       // residual.
-      if ((st_p_nxt == rd68031_pkg::ST_S0) || (st_p_nxt == rd68031_pkg::ST_ABT)) begin
+      if (nx_s0 || nx_abt) begin
         // A refused cycle moves no pin: the address, function code, size,
         // R/W, CIOUT, CBREQ and RMC stay as the last cycle left them.
-        if (st_p_nxt == rd68031_pkg::ST_S0) begin
+        if (nx_s0) begin
           rmc_hold  <= next_rmc;
           // The first bus cycle of a locked run, and it stays the first
           // through however many times it is retried.
@@ -2273,7 +2359,7 @@ module rd68032_biu #(
           cyc_brq   <= next_brq;
           cyc_ciout <= next_ciout;
         end
-        cyc_abt   <= (st_p_nxt == rd68031_pkg::ST_ABT);
+        cyc_abt   <= nx_abt;
         cyc_addr  <= next_addr;
         cyc_n     <= this_n;
         cyc_fill  <= next_fill;
@@ -2284,13 +2370,13 @@ module rd68032_biu #(
           // reading the bus again: doc/checkpoint.md rule 12); what it said
           // when it was taken, for one coming back from being set aside.
           if (take_pk) begin
-            op_dfill <= pk_dfill && (st_p_nxt == rd68031_pkg::ST_S0);
-            op_fillc <= pk_fillc && (st_p_nxt == rd68031_pkg::ST_S0);
+            op_dfill <= pk_dfill && nx_s0;
+            op_fillc <= pk_fillc && nx_s0;
             op_tail  <= pk_tail;
           end else begin
-            op_dfill <= take_req && req_dfill && (st_p_nxt == rd68031_pkg::ST_S0);
+            op_dfill <= take_req && req_dfill && nx_s0;
             op_fillc <= take_req && req_dfill && !req_rmc
-                     && (st_p_nxt == rd68031_pkg::ST_S0);
+                     && nx_s0;
             op_tail  <= (take_req && dc_pb) ? dc_nb : 3'd0;
           end
           fl_on      <= 1'b0;
@@ -2665,7 +2751,7 @@ module rd68032_biu #(
   // R/W, latched on that same edge, not matter there.
   logic dben_q, dben_rise, dben_fall, dben_tp, dben_tn;
   always_comb begin
-    if (st_p_nxt == rd68031_pkg::ST_S0) dben_rise = 1'b0;
+    if (nx_s0) dben_rise = 1'b0;
     else                                dben_rise = dben_of(st_p_nxt, st_n, cyc_rw);
     dben_fall = dben_of(st_p, st_n_nxt, cyc_rw);
   end
