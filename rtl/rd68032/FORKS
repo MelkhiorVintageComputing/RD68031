@@ -2,6 +2,11 @@
 # current with. tools/fork_diff.py lists what RD68031 has changed in them since;
 # porting a change moves its commit here. doc/rd68032.md, "Keeping the fork".
 #
+# Not here: rtl/rd68032/gen/rd68032_ucode_rom.sv, the microcode store with its
+# SLOW bits (X5). It is not a copy: tools/ucode/assemble.py writes it from the
+# same program as RD68031's, in the same run, and `make ucode-check` fails if
+# either is stale.
+#
 # module   rd68031 file              ported up to
 top        rtl/rd68031_top.sv        084eca2
 biu        rtl/rd68031_biu.sv        a70a80b

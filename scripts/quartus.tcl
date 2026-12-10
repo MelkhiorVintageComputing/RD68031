@@ -94,11 +94,31 @@ proc main {} {
     close $fp
 
     # Out of context, by hand: everything but the clock becomes a virtual pin.
-    set_instance_assignment -name VIRTUAL_PIN ON -to *
+    # The project file keeps assignments from run to run, so they are cleared
+    # first.
+    remove_all_instance_assignments -name VIRTUAL_PIN
     if {$rd_n > 0} {
-        set_instance_assignment -name VIRTUAL_PIN OFF -to clk_core
-        set_instance_assignment -name VIRTUAL_PIN OFF -to clk_bus
+        # RD68032 (doc/rd68032.md, X5): every port but the two clocks, by its
+        # name -- all of them end in _i, _o or _oe, or are rst_n -- and the two
+        # clocks on dedicated clock inputs. The wildcard RD68031 uses also made
+        # the clocks' input buffers virtual ("clock port is fed by virtual pin
+        # clk_core~input"), so the clocks were driven from logic cells, one of
+        # them 1.75 ns further from its global buffer than the other, and the
+        # hold checks between the core side and the bus side measured that
+        # skew -- which on a board, with both clocks from one PLL (X6), is not
+        # there. Two clock inputs of a DE1-SoC and of a DE10-Lite; on any other
+        # part the fitter places them.
+        foreach pat {*_i* *_o* rst_n} {
+            set_instance_assignment -name VIRTUAL_PIN ON -to $pat
+        }
+        set clkpins [dict create 5CSEMA5F31C6 {AF14 AA16} 10M50DAF484C6GES {P11 N14}]
+        if {[dict exists $clkpins $part]} {
+            lassign [dict get $clkpins $part] pc pb
+            set_location_assignment PIN_$pc -to clk_core
+            set_location_assignment PIN_$pb -to clk_bus
+        }
     } else {
+        set_instance_assignment -name VIRTUAL_PIN ON -to *
         set_instance_assignment -name VIRTUAL_PIN OFF -to clk
     }
 

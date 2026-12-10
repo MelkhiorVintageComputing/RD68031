@@ -770,6 +770,11 @@ SHOP = enc(
 # touching the checkpoint layout.
 UADDR_BITS = 12
 
+# RD68032 only (doc/rd68032.md, X5): the bits its microcode store keeps beside
+# each microword for SLOW, the core clocks the microword waits for a registered
+# unit. Not part of the microword: RD68031's store does not have them.
+X32_SLOW_BITS = 2
+
 FIELDS = OrderedDict([
     ('seq',   (3,  SEQ,   'NEXT')),
     ('cond',  (7,  COND,  'NEVER')),

@@ -386,6 +386,29 @@ always @(posedge dut.clk) begin
   end
 end
 
+// X5: a microword waiting on a unit's output register (its SLOW count not yet
+// reached) writes nothing: no register or cache commits, no operand is asked
+// for, and nothing is ordered to the MMU or the caches.
+always @(negedge clk_core) begin
+  if (rst_n && dut.u_seq.slow_wait
+      && (dut.u_seq.retire || dut.u_seq.req_want || dut.mmu_go || (dut.cach_op != 4'd0))) begin
+    fails = fails + 1;
+    $display("  FAIL: RD68032: a write while a microword is slow at %0t", $time);
+  end
+end
+
+// X5: MOVEM's REGNR compares the register it stores with stage D's bits 2:0,
+// not with rsel, which is that field whenever REGNR is read.
+always @(negedge clk_core) begin
+  if (rst_n && (dut.u_seq.uw[rd68031_ucode_pkg::U_ASRC_LSB +: rd68031_ucode_pkg::U_ASRC_W]
+                == rd68031_ucode_pkg::U_ASRC_REGNR)
+      && (dut.u_seq.rsel !== dut.u_seq.stg_d[2:0])) begin
+    fails = fails + 1;
+    $display("  FAIL: RD68032: REGNR read with rsel %0d, not stage D's %0d at %0t",
+             dut.u_seq.rsel, dut.u_seq.stg_d[2:0], $time);
+  end
+end
+
 `endif
 task automatic check(input bit ok, input string what);
   checks = checks + 1;

@@ -85,6 +85,11 @@ import isa  # noqa: E402
 EXEMPT = {'the microcode store read register, rd68031_ucode_rom.rom_q':
           isa.layout()[1]}
 
+# RD68032's store (rtl/rd68032/gen/rd68032_ucode_rom.sv) is the same register,
+# reset-equivalent the same way, with SLOW beside the microword.
+EXEMPT_X32 = {'the microcode store read register, rd68032_ucode_rom.rom_q':
+              isa.layout()[1] + isa.X32_SLOW_BITS}
+
 FORBIDDEN = [
     (re.compile(r'^\s*initial\b'),
      "`initial` block -- ASIC has no power-on state"),
@@ -217,7 +222,8 @@ def main():
                 print(f'  {c}: {n}')
             print('  Add it to RESET_FF or UNRESET_FF in tools/reset_audit.py.')
 
-        allowed = sum(EXEMPT.values())
+        exempt = EXEMPT_X32 if args.top == 'rd68032_top' else EXEMPT
+        allowed = sum(exempt.values())
         found = sum(unreset.values())
         if found > allowed:
             failed = True

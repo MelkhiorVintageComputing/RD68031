@@ -64,8 +64,8 @@ IVFLAGS := -g2012 -Wall -Wno-timescale -DTB_ICACHE_ENTRIES=$(ICACHE_ENTRIES) \
 # RD68031 is the default and reads no fragment, so that nothing it builds can
 # depend on one.
 VARIANT ?= rd68031
-# `make cycles` writes its table into RD68031's document; a variant points this
-# at a copy in its build directory, so that it never rewrites RD68031's.
+# `make cycles` writes its table into RD68031's document; a variant writes its
+# own table into its build directory instead (tools/cycles.py table32).
 CYCLES_DOC := doc/timing-divergences.md
 # `make impl`'s extra arguments: a variant's constraints file, clock ratio and
 # core period. RD68031 passes none.
@@ -597,9 +597,13 @@ cycles: dirs
 	@for f in $(BUILD)/cycles.out $(BUILD)/cycles_sync.out; do \
 	   grep -E '^  FAIL' $$f | head -20; \
 	   grep -q '^PASS' $$f || { tail -5 $$f; exit 1; }; done
-	@test $(CYCLES_DOC) = doc/timing-divergences.md || cp doc/timing-divergences.md $(CYCLES_DOC)
+ifeq ($(VARIANT),rd68031)
 	@python3 tools/cycles.py check $(BUILD)/cycles.out $(BUILD)/cycles_sync.out \
 	    --doc $(CYCLES_DOC)
+else
+	@python3 tools/cycles.py table32 $(BUILD)/cycles.out $(BUILD)/cycles_sync.out \
+	    $(N) $(BUILD)/cycles32.md
+endif
 
 # ---------------------------------------------------------------------------
 # The caches are architecturally invisible

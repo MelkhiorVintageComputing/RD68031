@@ -509,6 +509,176 @@ endmodule""" % (width, hex_w, illegal))
     return '\n'.join(out) + '\n'
 
 
+# --------------------------------------------------------------------------
+# RD68032's microcode store (doc/rd68032.md, X5)
+#
+# The same program, read the same way, with two differences that RD68031's store
+# does not have and must not get -- its output is checked byte for byte:
+#
+# - Beside each microword, SLOW: how many core clocks the microword waits, at
+#   full rate, before its result is taken. A unit too deep for one core clock has
+#   an output register; the microwords that read it wait for that register.
+#   rd68032_seq stalls them for SLOW clocks; in the compatibility mode it ignores
+#   the field, and the core is RD68031's clock for clock.
+# - No multiplexer after the read. RD68031 selects the illegal entry with a flag
+#   registered beside the read, and so puts one logic level on every path out of
+#   the store. Here a micro-address above the program reads the illegal entry
+#   itself, decided on the address, where the reset choice already stands.
+# --------------------------------------------------------------------------
+GEN32 = os.path.join(ROOT, 'rtl', 'rd68032', 'gen')
+SLOW_BITS = isa.X32_SLOW_BITS
+
+
+def slow_clocks(f):
+    """The core clocks a microword waits for a registered unit, at full rate.
+
+    The multiplier: its product is registered (mul_q), so whatever reads it --
+    MULLO and MULHI, the multiply's condition codes, the overflow condition --
+    waits one clock. Its operands are T0 and T1 and the signedness, none of which
+    the waiting microword changes, so the register holds this microword's
+    product by its second clock.
+
+    The bit-field unit: what it gives the registers and the codes is registered,
+    so the BF_ A sources and CCR BF wait one clock. Its inputs are a data
+    register, the read data, the offset, the width and T3, and a microword that
+    reads it has no bus access (check_bf_shape), so none of them moves.
+
+    The shifter: its result and codes are registered, so ALU SHIFT and CCR SHIFT
+    wait one clock, on an operand and a count that do not move either.
+    """
+    n = 0
+    if (f.get('asrc') in MUL_ASRC or f.get('ccr') in ('MUL32', 'MUL64')
+            or (f.get('cond') == 'MDOVF' and f.get('mdop', 'NONE') != 'DIV')):
+        n = max(n, 1)
+    if f.get('asrc') in BF_ASRC or f.get('ccr') == 'BF':
+        n = max(n, 1)
+    if f.get('alu') == 'SHIFT' or f.get('ccr') == 'SHIFT':
+        n = max(n, 1)
+    return n
+
+
+def check_regnr_size():
+    """REGNR reads the register MOVEM to -(An) stores, less the operand size when
+    it is An itself. RD68032's sequencer takes that size from IR bit 6 directly,
+    not through the size decode, so a microword that reads REGNR must select
+    IR6. It also puts REGNR in the result's copy arm and not on the A bus, so
+    the microword must read it as its A source and copy it (ALU A)."""
+    return ['microword %d reads REGNR with szsel=%s asrc=%s alu=%s, not IR6, '
+            'the A source and A -- %s'
+            % (i, f.get('szsel'), f.get('asrc'), f.get('alu', 'A'), c)
+            for i, (f, c) in enumerate(program.WORDS)
+            if 'REGNR' in (f.get('asrc'), f.get('bsrc'))
+            and (f.get('szsel') != 'IR6' or f.get('asrc') != 'REGNR'
+                 or f.get('alu', 'A') != 'A')]
+
+
+def check_bitmask_size():
+    """RD68032's sequencer picks the bit mask's modulus by the microword's own
+    SIZE, not through the size decode, so a microword that reads BITMASK must
+    not select its size from elsewhere."""
+    return ['microword %d reads BITMASK with szsel=%s -- %s'
+            % (i, f.get('szsel'), c)
+            for i, (f, c) in enumerate(program.WORDS)
+            if 'BITMASK' in (f.get('asrc'), f.get('bsrc'))
+            and f.get('szsel', 'FIXED') != 'FIXED']
+
+
+CKPT_DSTS = ('STG_D', 'STG_C', 'STG_B', 'PC_D', 'FILL', 'SCANPC')
+
+
+def check_ckpt_shape():
+    """What RTE and the coprocessor's scanPC put back into the instruction pipe
+    is read data, T0 or stage D's address copied, or that address plus two or
+    four. RD68032's sequencer gives the pipe a multiplexer of its own for those
+    and not the result bus."""
+    bad = []
+    for i, (f, c) in enumerate(program.WORDS):
+        if f.get('dst') not in CKPT_DSTS:
+            continue
+        a, alu = f.get('asrc'), f.get('alu', 'A')
+        ok = ((alu == 'A' and a in ('RDATA', 'T0', 'PC_D'))
+              or (alu == 'ADD' and a == 'PC_D' and f.get('bsrc') in ('TWO', 'FOUR')))
+        if not ok:
+            bad.append('microword %d writes the pipe (%s) with asrc=%s alu=%s '
+                       'bsrc=%s -- %s' % (i, f['dst'], a, alu, f.get('bsrc'), c))
+    return bad
+
+
+def check_slow():
+    """A waiting microword asks nothing of the bus and does not retire early."""
+    bad = []
+    for i, (f, c) in enumerate(program.WORDS):
+        n = slow_clocks(f)
+        if n >= (1 << SLOW_BITS):
+            bad.append('microword %d waits %d clocks, more than SLOW holds -- %s'
+                       % (i, n, c))
+        if n and (f.get('bus', 'NONE') != 'NONE' or f.get('early')
+                  or f.get('post')):
+            bad.append('microword %d waits for a registered unit and has a bus '
+                       'access -- %s' % (i, c))
+    return bad
+
+
+def ucode_rom_x32():
+    words, width = assemble_words()
+    iw = max(1, (len(words) - 1).bit_length())
+    assert iw < isa.UADDR_BITS
+    ill = program.entry('illegal')
+    xw = width + SLOW_BITS
+    hex_w = (xw + 3) // 4
+    out = [BANNER.replace('frames.py', 'frames.py, for RD68032')]
+    out.append("""// RD68032's microcode store (doc/rd68032.md, X5).
+//
+// RD68031's store (rtl/gen/rd68031_ucode_rom.sv), the same program read the same
+// way -- at the NEXT micro-address, registered, the read register without a
+// reset and reset-equivalent -- with two differences:
+//
+// - `slow`, beside each microword: the core clocks it waits at full rate for a
+//   unit whose output is registered (assemble.py, slow_clocks). rd68032_seq
+//   ignores it in the compatibility mode.
+// - No multiplexer after the read. A micro-address above the program, which no
+//   reachable one is, reads the illegal entry (%d) itself: the choice is made on
+//   the address, beside the reset one, and the word comes straight out of the
+//   memory. RD68031 made it after the read, with a registered flag, one logic
+//   level on every path from the store.
+module rd68032_ucode_rom (
+    input  logic          clk,
+    input  logic          rst_n,
+    input  logic [%d:0]   addr,
+    output logic [%d:0]   uw,
+    output logic [%d:0]     slow
+);
+
+  logic [%d:0] a;
+  logic [%d:0] a_lo;
+  assign a    = rst_n ? addr : %d'd%d;
+  assign a_lo = (|a[%d:%d]) ? %d'd%d : a[%d:0];
+
+  (* rom_style = "block" *)
+  logic [%d:0] rom_q;
+  assign uw   = rom_q[%d:0];
+  assign slow = rom_q[%d:%d];
+
+  always_ff @(posedge clk) begin
+      case (a_lo)""" % (ill, isa.UADDR_BITS - 1, width - 1, SLOW_BITS - 1,
+                         isa.UADDR_BITS - 1, iw - 1,
+                         isa.UADDR_BITS, program.entry('reset'),
+                         isa.UADDR_BITS - 1, iw, iw, ill, iw - 1,
+                         xw - 1, width - 1, xw - 1, width))
+    for i, w in enumerate(words):
+        f, comment = program.WORDS[i]
+        x = (slow_clocks(f) << width) | w
+        out.append("        %d'd%-5d: rom_q <= %d'h%0*X;%s"
+                   % (iw, i, xw, hex_w, x,
+                      ('   // ' + comment) if comment else ''))
+    out.append("""        default:      rom_q <= %d'h%0*X;   // the illegal entry
+      endcase
+  end
+
+endmodule""" % (xw, hex_w, words[ill]))
+    return '\n'.join(out) + '\n'
+
+
 def decode_rom():
     ordered = program.PATTERNS
     disjoint = make_disjoint(ordered)
@@ -723,6 +893,7 @@ OUTPUTS = {
     os.path.join(GEN, 'rd68031_ucode_pkg.sv'): ucode_pkg,
     os.path.join(GEN, 'rd68031_ucode_rom.sv'): ucode_rom,
     os.path.join(GEN, 'rd68031_decode_rom.sv'): decode_rom,
+    os.path.join(GEN32, 'rd68032_ucode_rom.sv'): ucode_rom_x32,
     os.path.join(ROOT, 'build', 'checkpoint-tables.md'): doc_tables,
     os.path.join(ROOT, 'doc', 'checkpoint.md'): checkpoint_doc,
 }
@@ -1394,7 +1565,8 @@ def main():
     bad = (frames.check() + isa.check() + check_cond_dst() + check_live_shape() + check_bf_shape() + check_mul_shape() + check_shift_src()
            + check_ea_live() + check_ea_set() + check_rdata_restart() + check_read_no_pipe()
            + check_areg_size() + check_restore_order() + check_frame_fields() + check_posted()
-           + check_short_reads())
+           + check_short_reads() + check_slow() + check_regnr_size()
+           + check_ckpt_shape() + check_bitmask_size())
     if bad:
         print('FAIL: the tables are not self-consistent')
         for b in bad:

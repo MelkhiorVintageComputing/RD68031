@@ -17,8 +17,14 @@ R32_FORKS := top biu sync dedge_ff seq mmu dcache
 R32_NEW   := phase
 R32_SRCS  := $(foreach m,$(R32_FORKS) $(R32_NEW),rtl/rd68032/rd68032_$(m).sv)
 
-TOP   := rd68032_top
-SRCS  := $(filter-out $(foreach m,$(R32_FORKS),rtl/rd68031_$(m).sv),$(SRCS)) $(R32_SRCS)
+# Generated: the microcode store, with each microword's SLOW beside it (X5),
+# from the same program as RD68031's (tools/ucode/assemble.py).
+R32_GEN   := ucode_rom
+
+TOP    := rd68032_top
+SRCS   := $(filter-out $(foreach m,$(R32_FORKS),rtl/rd68031_$(m).sv),$(SRCS)) $(R32_SRCS)
+GENSRC := $(filter-out $(foreach m,$(R32_GEN),rtl/gen/rd68031_$(m).sv),$(GENSRC)) \
+          $(foreach m,$(R32_GEN),rtl/rd68032/gen/rd68032_$(m).sv)
 RTL   := $(PKGS) $(GENPKG) $(GENSRC) $(SRCS)
 VLT   := $(VLT) rtl/rd68032/rd68032.vlt
 BUILD := build/rd68032-n$(N)
@@ -48,9 +54,9 @@ ifneq ($(COMPAT),1)
 VTBS := core_rawhit_x32_tb
 endif
 
-# `make cycles` regenerates its table in a copy of doc/timing-divergences.md in
-# the build directory: RD68031's document keeps RD68031's counts.
-CYCLES_DOC := $(BUILD)/timing-divergences.md
+# `make cycles` writes RD68032's table (bus and core clocks beside RD68031's
+# frozen counts and UM 11) to $(BUILD)/cycles32.md, and leaves RD68031's
+# document alone -- tools/cycles.py table32.
 
 # `make impl`: the two clocks, the core's period in ns (X4's target: 20, a 50 MHz
 # core on a 25 MHz bus at N=2). scripts/rd68032.xdc.

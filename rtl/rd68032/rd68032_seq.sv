@@ -228,8 +228,12 @@ module rd68032_seq #(
   logic [4:0] cp_ea;
   logic [15:0] cp_int;
 
-  rd68031_ucode_rom u_urom (
-      .clk (clk), .rst_n (core_rst_n), .addr (upc_nxt), .uw (uw));
+  // RD68032's store: RD68031's program, with each microword's SLOW beside it
+  // (rtl/rd68032/gen/rd68032_ucode_rom.sv, doc/rd68032.md, X5).
+  logic [1:0] uslow;
+  rd68032_ucode_rom u_urom (
+      .clk (clk), .rst_n (core_rst_n), .addr (upc_nxt), .uw (uw),
+      .slow (uslow));
 
   // The word to decode. An instruction ends with one microword that both
   // advances the pipe and decodes, so the opcode the decoder must look at is the
@@ -355,8 +359,9 @@ module rd68032_seq #(
   logic [3:0] frame_code;
   logic [31:0] bf_offset;
   logic [31:0] bf_byteoff;
-  logic [31:0] bf_field, bf_sxfield, bf_merged_reg;
+  logic [31:0] bf_field, bf_sxfield, bf_merged_reg, bf_ffo_sum;
   logic  [5:0] bf_ffo;
+  logic [31:0] bf_field_c, bf_sxfield_c, bf_merged_reg_c, bf_ffo_sum_c;
   logic [2:0] irq_taking_q;
   logic [31:0] pc_prev_q;   // the address of the instruction just finished
   logic [31:0] ea_save;
@@ -464,6 +469,19 @@ module rd68032_seq #(
   assign rsel = (eadst_q || `UF(EADST)) ? stg_d[11:9] : stg_d[2:0];
   assign wsel = stg_d[11:9];
 
+  // RD68032, X5: the register rsel names, read late. Both candidates are read
+  // from stage D's two fields, which are registers, and the microword's EADST
+  // bit picks one of the two at the end, rather than steering the register
+  // file's eight-way read from the microcode store. The same values as
+  // dreg[rsel] and "A7 is the stack pointer in use, else areg[rsel]".
+  logic        rsel_hi;
+  logic [31:0] dreg_rsel, areg_rsel;
+  assign rsel_hi   = eadst_q || `UF(EADST);
+  assign dreg_rsel = rsel_hi ? dreg[stg_d[11:9]] : dreg[stg_d[2:0]];
+  assign areg_rsel = rsel_hi
+      ? ((stg_d[11:9] == 3'd7) ? sp_read : areg[stg_d[11:9]])
+      : ((stg_d[2:0]  == 3'd7) ? sp_read : areg[stg_d[2:0]]);
+
   // The index register an extension word names, sized and scaled -- PRM 2.5 and
   // table 2-1. D/A is bit 15, the register number bits 14:12, W/L bit 11 (a
   // sign-extended word or a long word) and SCALE bits 10:9 (1, 2, 4 or 8).
@@ -497,8 +515,7 @@ module rd68032_seq #(
   always_comb begin
     if (xw_full && xw_q[7])      ea_base = 32'd0;
     else if (eapc_q)             ea_base = stg_b_addr - 32'd2;
-    else if (rsel == 3'd7)       ea_base = sp_read;
-    else                         ea_base = areg[rsel];
+    else                         ea_base = areg_rsel;
   end
 
   // ==========================================================================
@@ -647,9 +664,8 @@ module rd68032_seq #(
       rd68031_ucode_pkg::U_ASRC_XW:    a_bus = {{16{xw_q[15]}}, xw_q};
       rd68031_ucode_pkg::U_ASRC_PC_D:  a_bus = pc_d;
       rd68031_ucode_pkg::U_ASRC_SR:    a_bus = {16'd0, sr_q};
-      rd68031_ucode_pkg::U_ASRC_DREG:  a_bus = dreg[rsel];
-      rd68031_ucode_pkg::U_ASRC_AREG:  a_bus = (rsel == 3'd7) ? sp_read
-                                                              : areg[rsel];
+      rd68031_ucode_pkg::U_ASRC_DREG:  a_bus = dreg_rsel;
+      rd68031_ucode_pkg::U_ASRC_AREG:  a_bus = areg_rsel;
       rd68031_ucode_pkg::U_ASRC_DREGW: a_bus = dreg[wsel];
       rd68031_ucode_pkg::U_ASRC_AREGW: a_bus = (wsel == 3'd7) ? sp_read
                                                               : areg[wsel];
@@ -717,7 +733,9 @@ module rd68032_seq #(
       rd68031_ucode_pkg::U_ASRC_IRQVEC:
         a_bus = {22'd0, req_rdata[7:0], 2'b00};
       rd68031_ucode_pkg::U_ASRC_REGN:  a_bus = regn_val;
-      rd68031_ucode_pkg::U_ASRC_REGNR: a_bus = regnr_val;
+      // RD68032, X5: REGNR is not on the A bus but in the result's copy arm
+      // (y, ALU A, below): MOVEM's mask scan, the register read and the
+      // subtraction above were in front of the adder otherwise.
       // The product is not on the A bus either: see bf_a below.
       rd68031_ucode_pkg::U_ASRC_DIVQ:  a_bus = div_q;
       rd68031_ucode_pkg::U_ASRC_DIVR:  a_bus = div_r;
@@ -786,7 +804,7 @@ module rd68032_seq #(
       // a reading of a gap in the manual, and doc/manual-contradictions.md
       // (entry 14) records why this one takes the literal reading instead.
       rd68031_ucode_pkg::U_ASRC_BF_FFO:
-        bf_a = bf_offset + {26'd0, bf_ffo};
+        bf_a = bf_ffo_sum;
       rd68031_ucode_pkg::U_ASRC_BF_MERGED:  bf_a = bf_merged_reg;
       rd68031_ucode_pkg::U_ASRC_MULLO:      bf_a = mul_full[31:0];
       rd68031_ucode_pkg::U_ASRC_MULHI:      bf_a = mul_full[63:32];
@@ -825,9 +843,8 @@ module rd68032_seq #(
       rd68031_ucode_pkg::U_BSRC_T3:    b_bus = t_q[3];
       rd68031_ucode_pkg::U_BSRC_XW:    b_bus = {{16{xw_q[15]}}, xw_q};
       rd68031_ucode_pkg::U_BSRC_DISP8: b_bus = {{24{stg_d[7]}}, stg_d[7:0]};
-      rd68031_ucode_pkg::U_BSRC_DREG:  b_bus = dreg[rsel];
-      rd68031_ucode_pkg::U_BSRC_AREG:  b_bus = (rsel == 3'd7) ? sp_read
-                                                              : areg[rsel];
+      rd68031_ucode_pkg::U_BSRC_DREG:  b_bus = dreg_rsel;
+      rd68031_ucode_pkg::U_BSRC_AREG:  b_bus = areg_rsel;
       rd68031_ucode_pkg::U_BSRC_RDATA: b_bus = req_rdata[31:0];
       rd68031_ucode_pkg::U_BSRC_STG_C_U: b_bus = {16'd0, stg_c};
       rd68031_ucode_pkg::U_BSRC_STG_C_S: b_bus = {{16{stg_c[15]}}, stg_c};
@@ -913,7 +930,13 @@ module rd68032_seq #(
     if (!regnr[3])               regnr_reg = dreg[regnr[2:0]];
     else if (regnr[2:0] == 3'd7) regnr_reg = sp_read;
     else                         regnr_reg = areg[regnr[2:0]];
-    if (regnr[3] && (regnr[2:0] == rsel)) regnr_val = regnr_reg - opsize_bytes;
+    // RD68032, X5: the size is IR6's and the addressing register is bits 2:0,
+    // both read from stage D rather than through the microword's decode (the
+    // microword is MOVEM's, whose size selector is IR6 -- assemble.py,
+    // check_regnr_size -- and whose rsel is bits 2:0, which the harness
+    // checks), so this subtraction starts from registers and not from the
+    // microcode store.
+    if (regnr[3] && (regnr[2:0] == stg_d[2:0])) regnr_val = regnr_reg - (stg_d[6] ? 32'd4 : 32'd2);
     else                                  regnr_val = regnr_reg;
   end
 
@@ -931,16 +954,24 @@ module rd68032_seq #(
   // modulo 8 when it is a byte in memory. The operand size already says which,
   // so the mask follows it rather than the microword.
   // ==========================================================================
-  logic [5:0]  bit_num;
-  logic [4:0]  bit_sel;
-
   // A static bit number has been LATCHED by then, not left in stage C: the
   // effective address's extension words follow it, so the address routine has
   // already eaten past it. See the note in program.py's bitop.
-  assign bit_num = `UF(BITIMM) ? xw_q[5:0] : dreg[wsel][5:0];
-  assign bit_sel = (eff_size == rd68031_ucode_pkg::U_SIZE_BYTE)
-                   ? {2'd0, bit_num[2:0]} : bit_num[4:0];
-  assign bit_mask = 32'd1 << bit_sel;
+  //
+  // RD68031 forms the bit number (xw_q or the register's) and reduces it by
+  // the operand size, through the size decode. RD68032, X5: the four masks
+  // there can be, from the two bit numbers and the two moduli, are made from
+  // registers, and the microword's BITIMM and SIZE bits pick one. A microword
+  // that reads the mask has a size of its own and no size selector
+  // (assemble.py, check_bitmask_size), so SIZE is its operand size.
+  logic [31:0] bm_il, bm_ib, bm_rl, bm_rb;
+  assign bm_il = 32'd1 << xw_q[4:0];
+  assign bm_ib = 32'd1 << xw_q[2:0];
+  assign bm_rl = 32'd1 << dreg[wsel][4:0];
+  assign bm_rb = 32'd1 << dreg[wsel][2:0];
+  assign bit_mask = `UF(BITIMM)
+      ? ((`UF(SIZE) == rd68031_ucode_pkg::U_SIZE_BYTE) ? bm_ib : bm_il)
+      : ((`UF(SIZE) == rd68031_ucode_pkg::U_SIZE_BYTE) ? bm_rb : bm_rl);
 
   // ==========================================================================
   // The shifter
@@ -977,8 +1008,8 @@ module rd68032_seq #(
     end
   end
 
-  logic [31:0] sh_res;
-  logic        sh_c, sh_v, sh_x, sh_xwr;
+  logic [31:0] sh_res, sh_res_c;
+  logic        sh_c, sh_v, sh_x, sh_xwr, sh_c_c, sh_v_c, sh_x_c, sh_xwr_c;
 
   // The extend bit goes through a named signal rather than straight into the
   // port. A PACKAGE-SCOPED name inside a port connection is read by Quartus as
@@ -994,13 +1025,34 @@ module rd68032_seq #(
   // rather than the A bus, which also carries the bit-field unit's results.
   logic [31:0] sh_op;
   assign sh_op = (`UF(ASRC) == rd68031_ucode_pkg::U_ASRC_RDATA) ? req_rdata[31:0]
-                                                                  : dreg[rsel];
+                                                                  : dreg_rsel;
 
   rd68031_shifter u_shifter (
       .op (sh_op), .count (sh_count), .size (sh_size), .kind (sh_kind),
       .left (sh_left), .x_in (sh_x_in),
-      .res (sh_res), .c_out (sh_c), .v_out (sh_v), .x_out (sh_x),
-      .x_write (sh_xwr));
+      .res (sh_res_c), .c_out (sh_c_c), .v_out (sh_v_c), .x_out (sh_x_c),
+      .x_write (sh_xwr_c));
+
+  // RD68032, X5: at full rate the shifter's result and codes are registered,
+  // and the microwords that take them (ALU SHIFT, CCR SHIFT) wait a core clock
+  // for the register (assemble.py, slow_clocks). Its count comes from the
+  // microword's size decode, and from there through the shifter to the
+  // registers was the longest path of the core. The operand, count and kind
+  // are registers the waiting microword does not change.
+  logic [31:0] sh_res_q;
+  logic  [3:0] sh_f_q;
+  always_ff @(posedge clk or negedge core_rst_n) begin
+    if (!core_rst_n) begin
+      sh_res_q <= 32'd0;
+      sh_f_q   <= 4'd0;
+    end else begin
+      sh_res_q <= sh_res_c;
+      sh_f_q   <= {sh_c_c, sh_v_c, sh_x_c, sh_xwr_c};
+    end
+  end
+  assign sh_res = FULL ? sh_res_q : sh_res_c;
+  assign {sh_c, sh_v, sh_x, sh_xwr} = FULL ? sh_f_q
+                                           : {sh_c_c, sh_v_c, sh_x_c, sh_xwr_c};
 
   // The four bits of the format word. UM Table 8-6.
   always_comb begin
@@ -1205,7 +1257,7 @@ module rd68032_seq #(
   assign bf_msb_ix = 5'(bf_width - 6'd1);
 
   logic [39:0] bf_merged_mem;
-  logic        bf_msb, bf_zero;
+  logic        bf_msb, bf_zero, bf_msb_c, bf_zero_c;
 
   // A named signal and not the expression in the port connection: Quartus reads
   // a package-scoped name there as an undeclared identifier -- coding standard.
@@ -1214,7 +1266,7 @@ module rd68032_seq #(
 
   rd68031_bitfield u_bf (
       .is_reg     (bf_is_reg),
-      .reg_data   (dreg[rsel]),
+      .reg_data   (dreg_rsel),
       .mem_data   (bf_window),
       .roff       (bf_offset[4:0]),
       .boff       (bf_offset[2:0]),
@@ -1223,13 +1275,45 @@ module rd68032_seq #(
       // result of the microword that writes it: that microword's result IS the
       // merge, so the two would depend on each other.
       .ins        (t_q[3]),
-      .field      (bf_field),
-      .sxfield    (bf_sxfield),
-      .msb        (bf_msb),
-      .zero       (bf_zero),
+      .field      (bf_field_c),
+      .sxfield    (bf_sxfield_c),
+      .msb        (bf_msb_c),
+      .zero       (bf_zero_c),
       .ffo        (bf_ffo),
-      .merged_reg (bf_merged_reg),
+      .merged_reg (bf_merged_reg_c),
       .merged_mem (bf_merged_mem));
+  assign bf_ffo_sum_c = bf_offset + {26'd0, bf_ffo};
+
+  // RD68032, X5: at full rate what the unit gives the registers and the
+  // condition codes is registered, and the microwords that read it (the BF_
+  // A sources, CCR BF) wait a core clock for the register (assemble.py,
+  // slow_clocks). From a data register through the unit, BFFFO's sum and the
+  // result multiplexer back to the registers was longer than a core clock.
+  // Those microwords ask nothing of the bus (check_bf_shape), so the window,
+  // the offset and width and T3 are registers they do not change. The merge
+  // into memory is the write data of a bus microword and is not registered.
+  logic [31:0] bf_field_q, bf_sxfield_q, bf_merged_reg_q, bf_ffo_sum_q;
+  logic  [1:0] bf_nz_q;
+  always_ff @(posedge clk or negedge core_rst_n) begin
+    if (!core_rst_n) begin
+      bf_field_q      <= 32'd0;
+      bf_sxfield_q    <= 32'd0;
+      bf_merged_reg_q <= 32'd0;
+      bf_ffo_sum_q    <= 32'd0;
+      bf_nz_q         <= 2'd0;
+    end else begin
+      bf_field_q      <= bf_field_c;
+      bf_sxfield_q    <= bf_sxfield_c;
+      bf_merged_reg_q <= bf_merged_reg_c;
+      bf_ffo_sum_q    <= bf_ffo_sum_c;
+      bf_nz_q         <= {bf_msb_c, bf_zero_c};
+    end
+  end
+  assign bf_field      = FULL ? bf_field_q      : bf_field_c;
+  assign bf_sxfield    = FULL ? bf_sxfield_q    : bf_sxfield_c;
+  assign bf_merged_reg = FULL ? bf_merged_reg_q : bf_merged_reg_c;
+  assign bf_ffo_sum    = FULL ? bf_ffo_sum_q    : bf_ffo_sum_c;
+  assign {bf_msb, bf_zero} = FULL ? bf_nz_q : {bf_msb_c, bf_zero_c};
 
   // ==========================================================================
   // The binary-coded decimal adjust -- PRM 4
@@ -1329,7 +1413,17 @@ module rd68032_seq #(
   end
 
   assign mul_full66 = mul_a * mul_b;
-  assign mul_full   = mul_full66[63:0];
+
+  // RD68032, X5: at full rate the product is registered, and what reads it --
+  // MULLO, MULHI, the multiply's codes, MDOVF -- waits a core clock for it
+  // (assemble.py, slow_clocks). From the microcode store through the multiplier
+  // to a branch on its overflow was longer than a core clock.
+  logic [63:0] mul_q;
+  always_ff @(posedge clk or negedge core_rst_n) begin
+    if (!core_rst_n) mul_q <= 64'd0;
+    else             mul_q <= mul_full66[63:0];
+  end
+  assign mul_full = FULL ? mul_q : mul_full66[63:0];
 
   // PRM 4: MULx.L into a single register sets V when the product does not fit
   // in thirty-two bits -- which for a signed product means the top half is not
@@ -1444,7 +1538,9 @@ module rd68032_seq #(
 
   always_comb begin
     unique case (`UF(ALU))
-      rd68031_ucode_pkg::U_ALU_A:   y = a_bus;
+      // REGNR's only reader copies it (assemble.py, check_regnr_size).
+      rd68031_ucode_pkg::U_ALU_A:
+        y = (`UF(ASRC) == rd68031_ucode_pkg::U_ASRC_REGNR) ? regnr_val : a_bus;
       rd68031_ucode_pkg::U_ALU_B:   y = b_bus;
       rd68031_ucode_pkg::U_ALU_ADD,
       rd68031_ucode_pkg::U_ALU_ADDX,
@@ -1977,7 +2073,7 @@ module rd68032_seq #(
       // and a signed comparison. assemble.py's check_live_shape holds each to
       // that one shape, and with it no result -- the shifter's, the bit-field
       // unit's -- has a path into the next micro-address (doc/critical-path.md).
-      rd68031_ucode_pkg::U_COND_RESM1: cond_true = (dreg[rsel][15:0] == 16'h0000);
+      rd68031_ucode_pkg::U_COND_RESM1: cond_true = (dreg_rsel[15:0] == 16'h0000);
       rd68031_ucode_pkg::U_COND_EMPTY:    cond_true = (t_q[0][15:0] == 16'd0);
       rd68031_ucode_pkg::U_COND_NOTEMPTY: cond_true = (t_q[0][15:0] != 16'd0);
       // Bit 10 of the extension word: the long forms' 64-bit selector.
@@ -2145,8 +2241,12 @@ module rd68032_seq #(
   // An MMU instruction waits for a table search under way to finish, and PTEST
   // and PLOAD for their own -- rd68031_mmu. Assigned below.
   logic mmu_stall;
+  // RD68032, X5: a microword that reads a unit's output register waits SLOW
+  // core clocks for it (slow_cnt, below). Full rate only.
+  logic slow_wait;
   assign other_stall = wait_prev
                     || edge_wait
+                    || slow_wait
                     || iack_wait
                     || mmu_stall
                     || div_stall
@@ -2208,6 +2308,19 @@ module rd68032_seq #(
 
   assign retire = !stall;
   assign req_same = !retire && !fault_now;
+
+  // The clocks the microword has stalled so far, to three: a registered unit's
+  // output is this microword's once it has waited SLOW of them. Nothing the
+  // unit reads changes while it waits -- its operands are registers the
+  // microword does not write until it retires -- and a fault abandons the
+  // microword, whose rerun starts the count again.
+  logic [1:0] slow_cnt;
+  assign slow_wait = FULL && (slow_cnt < uslow);
+  always_ff @(posedge clk or negedge core_rst_n) begin
+    if (!core_rst_n)    slow_cnt <= 2'd0;
+    else if (!req_same) slow_cnt <= 2'd0;
+    else if (slow_cnt != 2'd3) slow_cnt <= slow_cnt + 2'd1;
+  end
 
   // The same microword as on the last core clock, the sequencer having stalled.
   always_ff @(posedge clk or negedge core_rst_n) begin
@@ -2367,7 +2480,7 @@ module rd68032_seq #(
   // that register stepped back by the operand size for -(An), which is what the
   // same microword writes back into it.
   logic [31:0] areg_ea;
-  assign areg_ea = (rsel == 3'd7) ? sp_read : areg[rsel];
+  assign areg_ea = areg_rsel;
 
   logic [31:0] req_addr_sel;
   always_comb begin
@@ -3435,9 +3548,27 @@ module rd68032_seq #(
   // +$0A is where the walk puts the depth. FC and FB are not among them: they are
   // what the frame tells the HANDLER, and this core writes them and never reads
   // them back -- doc/ssw.md.
+  //
+  // RD68032, X5: and not the result bus. What the pipe is given is read data,
+  // T0 or stage D's address, copied, or that address plus two or four
+  // (assemble.py, check_ckpt_shape), so it has a multiplexer of its own: from
+  // the store through the whole result bus to the queue's fill-point adder was
+  // longer than a core clock. The same value as y for every such microword.
+  logic [31:0] ckpt_a, ckpt_y;
+  always_comb begin
+    unique case (`UF(ASRC))
+      rd68031_ucode_pkg::U_ASRC_RDATA: ckpt_a = req_rdata[31:0];
+      rd68031_ucode_pkg::U_ASRC_T0:    ckpt_a = t_q[0];
+      default:                         ckpt_a = pc_d;
+    endcase
+    if (`UF(ALU) == rd68031_ucode_pkg::U_ALU_ADD)
+      ckpt_y = ckpt_a + ((`UF(BSRC) == rd68031_ucode_pkg::U_BSRC_TWO) ? 32'd2 : 32'd4);
+    else
+      ckpt_y = ckpt_a;
+  end
   assign ckpt_data = (`UF(DST) == rd68031_ucode_pkg::U_DST_PIPE_F)
                      ? {29'd0, rs_dv_q, rs_rb_q, rs_rc_q}
-                     : y;
+                     : ckpt_y;
 
   // ==========================================================================
   // Handing the faulted operand back to the bus unit -- UM 8.2.3
@@ -3551,7 +3682,7 @@ module rd68032_seq #(
                         eam_illegal, mul_full66[65:64], req_rdata[39:8],
                         // The bit number is taken modulo 32 at most, so its
                         // top bit is never part of an answer -- PRM 4.
-                        bit_num[5],
+                        xw_q[5],
                         req_rdata[39:32],
                         flt_addr, flt_bytes, flt_fc, flt_rw, flt_rmc, flt_dob,
                         flt_dib,

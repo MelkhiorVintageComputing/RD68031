@@ -57,6 +57,13 @@ module core_cycles_tb;
   longint unsigned clk_n;
   initial clk_n = 0;
   always @(posedge clk) clk_n++;
+`ifdef RD_VARIANT_32
+  // RD68032: the core clocks too, beside the bus clocks above.
+  longint unsigned cclk_n, tc_start, tc_start_end;
+  longint unsigned tookc [0:1];
+  initial cclk_n = 0;
+  always @(posedge clk_core) cclk_n++;
+`endif
 
   longint unsigned t_start, t_start_end;
   int unsigned     pass;
@@ -76,17 +83,26 @@ module core_cycles_tb;
         if (armed) begin
           // The boundary just noted ENDED the measured instruction.
           took[pass] = t_start_end - t_start;
+`ifdef RD_VARIANT_32
+          tookc[pass] = tc_start_end - tc_start;
+`endif
           pass++;
           armed = 1'b0;
         end
         if (dut.u_ifu.pc_d === x && pass < 2) begin
           t_start = t_start_end;
+`ifdef RD_VARIANT_32
+          tc_start = tc_start_end;
+`endif
           armed   = 1'b1;
         end
       end
       if (boundary) begin
         pending     = 1'b1;
         t_start_end = clk_n;
+`ifdef RD_VARIANT_32
+        tc_start_end = cclk_n;
+`endif
       end
       // +trace: every clock of the measured instruction's second pass.
       if (trace && armed && pass == 1)
@@ -195,7 +211,12 @@ module core_cycles_tb;
       if (!reached || pass != 2)
         $display("  FAIL: %s did not finish (%0d passes measured)", tag, pass);
       else
+      begin
         $display("CYCLES %s %0d %0d", tag, took[1], took[0]);
+`ifdef RD_VARIANT_32
+        $display("CYCLESC %s %0d %0d", tag, tookc[1], tookc[0]);
+`endif
+      end
     end
     $display("PASS: core_cycles_tb");
     $finish;
