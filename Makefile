@@ -1203,6 +1203,80 @@ quartus: dirs
 	@grep -E 'Logic utilization|Total logic elements|Total registers|Total (block )?memory bits|Total DSP|Total RAM Blocks|Embedded Multiplier' \
 	    $(QBUILD)/quartus_out/$(TOP).fit.summary
 
+# RD68032 in an FPGA, in context (doc/rd68032.md, X6): fpga/rd68032_fpga_top.sv,
+# its PLL and its pins, with the pins timed against the MC68030's AC
+# specifications at the bus clock (tools/io_constraints.py). `fpga` is Vivado
+# on $(XPART); `fpga-quartus` is Quartus on $(AFAMILY) $(APART), the PLL
+# module chosen by family (FPGA_CLKGEN).
+ifeq ($(VARIANT),rd68032)
+FBUILD := $(BUILD)/fpga
+
+fpga: dirs
+	@mkdir -p $(FBUILD)
+	@printf '%s\n' $(addprefix $(CURDIR)/,$(RTL)) > $(FBUILD)/rtl.f
+	@python3 tools/io_constraints.py xdc $(BUS_PERIOD) $(N) $(FBUILD)/io.xdc
+	@cd $(FBUILD) && $(CURDIR)/scripts/vivado.sh -mode batch -nojournal -nolog \
+	    -source $(CURDIR)/scripts/fpga.tcl \
+	    -tclargs $(XPART) $(CURDIR) $(N) $(BUS_PERIOD) $(ICACHE_ENTRIES) $(COPROCESSOR) $(DCACHE_ENTRIES) \
+	    > fpga.log 2>&1; rc=$$?; \
+	  grep -E '^(RD68032-FPGA|ERROR|CRITICAL WARNING)' fpga.log; exit $$rc
+
+# The wrapper in simulation: the ap030 programs through its pins, with the PLL's
+# stand-in (sim/models/rd68032_clkgen.sv), held to core_pins_tb's transfers on
+# the same slave models (tools/bus_diff.py). Light: iverilog only.
+fpga-sim: dirs build/programs/busprobe.hex build/programs/mmu_cosim.hex $(MMUHEX) $(COWMMU).hex
+	@mkdir -p $(FBUILD)/sim
+	@iverilog $(IVFLAGS) -I sim/tb -I sim/models -o $(BUILD)/core_pins_tb.vvp -s core_pins_tb \
+	    $(RTL) sim/models/rd68031_slave.sv sim/models/rd68031_busmon.sv sim/models/rd68031_perf.sv \
+	    sim/tb/core_pins_tb.sv > $(BUILD)/core_pins_tb.build.log 2>&1 \
+	  || { grep -v $(NOTES) $(BUILD)/core_pins_tb.build.log; exit 1; }
+	@iverilog $(IVFLAGS) -I sim/tb -I sim/models -o $(FBUILD)/sim/fpga_pins_x32_tb.vvp -s fpga_pins_x32_tb \
+	    $(RTL) sim/models/rd68032_clkgen.sv fpga/rd68032_fpga_top.sv \
+	    sim/models/rd68031_slave.sv sim/models/rd68031_busmon.sv sim/tb/fpga_pins_x32_tb.sv \
+	    > $(FBUILD)/sim/build.log 2>&1 \
+	  || { grep -v $(NOTES) $(FBUILD)/sim/build.log; exit 1; }
+	@ok=1; for p in $(AP030PROGS); do \
+	  e=; [ $$p = cow_mmu ] && e="+endaddr=2008 +endval=600d"; \
+	  vvp $(BUILD)/core_pins_tb.vvp +image=build/programs/$$p.hex +pins=$(FBUILD)/sim/$$p.core.pins $$e \
+	      > $(FBUILD)/sim/$$p.core.log 2>&1 & \
+	  vvp $(FBUILD)/sim/fpga_pins_x32_tb.vvp +image=build/programs/$$p.hex +pins=$(FBUILD)/sim/$$p.fpga.pins $$e \
+	      > $(FBUILD)/sim/$$p.fpga.log 2>&1; wait; \
+	  grep -h -E '^(PASS|FAIL)' $(FBUILD)/sim/$$p.core.log $(FBUILD)/sim/$$p.fpga.log | sed 's/^/  /'; \
+	  if grep -q '^PASS' $(FBUILD)/sim/$$p.fpga.log && \
+	     python3 tools/bus_diff.py pins $(FBUILD)/sim/$$p.core.pins $(FBUILD)/sim/$$p.fpga.pins \
+	      > $(FBUILD)/sim/$$p.diff 2>&1; then \
+	    echo "  PASS: $$p -- $$(sed -n 1p $(FBUILD)/sim/$$p.diff | sed 's/^ *//')"; \
+	  else echo "  FAIL: $$p"; sed -n '1,30p' $(FBUILD)/sim/$$p.diff; ok=0; fi; \
+	done; \
+	test $$ok -eq 1 && echo "PASS: fpga-sim"
+
+FQBUILD := $(FBUILD)/quartus-$(APART)
+ifneq ($(findstring 10M,$(APART)),)
+FPGA_CLKGEN := fpga/max10/rd68032_clkgen.sv
+FPGA_CLKPIN := P11
+else
+FPGA_CLKGEN := fpga/cyclonev/rd68032_clkgen.sv
+FPGA_CLKPIN := AF14
+endif
+
+fpga-quartus: dirs
+	@mkdir -p $(FQBUILD)
+	@printf '%s\n' $(addprefix $(CURDIR)/,$(RTL)) > $(FQBUILD)/rtl.f
+	@python3 tools/io_constraints.py sdc $(BUS_PERIOD) $(N) $(FQBUILD)/io.sdc
+	@rm -f $(FQBUILD)/fpga_io_detail.rpt $(FQBUILD)/fpga_clk_detail.rpt
+	@set -o pipefail; scripts/altera.sh quartus_sh -t scripts/fpga_quartus.tcl \
+	    $(FQBUILD) $(AFAMILY) $(APART) $(ICACHE_ENTRIES) $(COPROCESSOR) $(DCACHE_ENTRIES) \
+	    $(N) $(BUS_PERIOD) $(FPGA_CLKGEN) $(FPGA_CLKPIN) \
+	    > $(FQBUILD)/fit.log 2>&1 || { grep -E '^QUARTUS|Error' $(FQBUILD)/fit.log | head; exit 1; }
+	@grep -E '^QUARTUS' $(FQBUILD)/fit.log
+	@grep -A12 -E 'Slow 1[12]00mV 85C Model Fmax Summary' $(FQBUILD)/quartus_out/rd68032_fpga_top.sta.rpt \
+	    | grep -E 'MHz' | head -4
+	@grep -E 'Logic utilization|Total logic elements|Total registers|Total (block )?memory bits|Total DSP|Total RAM Blocks|Embedded Multiplier|Total PLLs|Total pins' \
+	    $(FQBUILD)/quartus_out/rd68032_fpga_top.fit.summary
+	@scripts/altera.sh quartus_sta -t scripts/fpga_sta.tcl $(FQBUILD) > $(FQBUILD)/sta.log 2>&1; rc=$$?; \
+	  grep -E '^QUARTUS-IO|Error' $(FQBUILD)/sta.log; exit $$rc
+endif
+
 lint-questa: dirs
 	@scripts/questa.sh $(BUILD) $(TOP) $(RTL)
 	@echo "  questa: ok"

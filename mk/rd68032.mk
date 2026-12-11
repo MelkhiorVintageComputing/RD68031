@@ -63,3 +63,9 @@ endif
 PERIOD_CORE ?= 20
 IMPLARGS := $(CURDIR)/scripts/rd68032.xdc $(N) $(PERIOD_CORE)
 QUARTUSARGS := scripts/rd68032.sdc $(N) $(PERIOD_CORE)
+
+# `make fpga` and `make fpga-quartus` (X6): the board's clock, CLK, in ns -- a
+# whole number the PLL modules divide by N (fpga/*/rd68032_clkgen.sv). 50 is
+# a 20 MHz bus, and the MC68030EC's 20 MHz column for its pins: the grade X6
+# gates at (doc/rd68032.md). BUS_PERIOD=40 is the 25 MHz one, reported.
+BUS_PERIOD ?= 50

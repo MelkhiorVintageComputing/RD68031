@@ -385,8 +385,18 @@ module rd68032_biu #(
   rd68032_sync #(.WIDTH (1), .RESET_VAL (1'b1)) u_sync_reset (
       .clk (clk), .en (en_f), .rst_n (rst_n), .d (reset_n_i), .q (reset_sync_n));
 
-  rd68032_sync #(.WIDTH (1), .RESET_VAL (1'b1)) u_sync_halt (
-      .clk (clk), .en (en_f), .rst_n (rst_n), .d (halt_n_i), .q (halt_sync_n));
+  // HALT is rd68032_sync written out: its first rank is also the falling-edge
+  // sample the termination reads (halt_nf, X6), one register at the pin.
+  logic halt_nf;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      halt_nf     <= 1'b1;
+      halt_sync_n <= 1'b1;
+    end else if (en_f) begin
+      halt_nf     <= halt_n_i;
+      halt_sync_n <= halt_nf;
+    end
+  end
 
   // CDIS goes on to both caches' lookups, and the data cache's lookup to the
   // ATC's address and the decision to start a cycle: so it is taken once more
@@ -573,7 +583,7 @@ module rd68032_biu #(
   // instead of S4 and S5").
   // ==========================================================================
   rd68031_pkg::bus_state_e st_p, st_p_nxt;
-  rd68031_pkg::bus_state_e st_n, st_n_nxt;
+  rd68031_pkg::bus_state_e st_n;
 
   logic [1:0] dsack_q;       // the port size sampled by DSACKx
   logic [2:0] end_now;       // how the cycle now ending ended, live
@@ -722,32 +732,116 @@ module rd68032_biu #(
   // register's next-state logic, which is a metastable sample of a multi-bit
   // register exactly where a device changes them (doc/bugs-found.md, M3). One
   // falling-edge flop, as the termination samples are: no synchroniser rank is
-  // added, so the restart is at most half a clock later than it was.
-  logic retry_clr_q;
+  // added, so the restart is at most half a clock later than it was. In
+  // RD68032 that flop is the samples themselves (berr_nf, halt_nf; X6, below).
   logic retry_clear;
-  assign retry_clear = retry_clr_q;
 
-  // The asynchronous termination inputs, in positive logic, for the falling-edge
-  // samples; and the synchronous ones, for the rising-edge samples.
+  // ==========================================================================
+  // The pins, sampled alone (doc/rd68032.md, X6)
+  //
+  // RD68031 reads its termination inputs where it uses them: the falling-edge
+  // registers' next states are functions of the pins. The pins' setup is then
+  // that logic's depth, and the MC68030's is 2 to 4 ns (specifications 27,
+  // 47A, 60) -- room for an FPGA's input register and nothing else. So here
+  // every one of them is sampled first, on the edge the MC68030 samples it, in
+  // a register of its own that the part's input cell can hold:
+  //
+  //   falling edges: BERR, HALT (the synchroniser's first rank), AVEC, DSACKx
+  //                  and the data bus;
+  //   rising edges:  STERM, CBACK, CIIN; and DSACKx again, for the port size
+  //                  (dsack_e, below).
+  //
+  // and everything that read a pin reads its sample instead, the same edge's
+  // value from just after that edge on. A falling-edge register whose next
+  // state depended on BERR is two registers, one for each value BERR might
+  // have had, and the sample picks one (the candidates, below); the
+  // termination verdict and the data latch are functions of the samples and of
+  // the conditions registered with them (term_apply). Each value is the one
+  // RD68031 has, on the same edge.
+  // ==========================================================================
+  logic        berr_nf, avec_nf;   // the falling-edge samples, as the pins are
+  logic  [1:0] dsack_f;
+  logic [31:0] d_f;
+  logic        sterm_nr, cback_nr, ciin_nr;   // the rising-edge samples
+  logic  [1:0] dsack_e;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      berr_nf  <= 1'b1;
+      avec_nf  <= 1'b1;
+      dsack_f  <= rd68031_pkg::DSACK_WAIT;
+      d_f      <= '0;
+      sterm_nr <= 1'b1;
+      cback_nr <= 1'b1;
+      ciin_nr  <= 1'b1;
+      dsack_e  <= rd68031_pkg::DSACK_WAIT;
+    end else begin
+      if (en_f) begin
+        berr_nf <= berr_n_i;
+        avec_nf <= avec_n_i;
+        dsack_f <= dsack_n_i;
+        d_f     <= d_i;
+      end
+      if (en_r) begin
+        sterm_nr <= sterm_n_i;
+        cback_nr <= cback_n_i;
+        ciin_nr  <= ciin_n_i;
+        dsack_e  <= dsack_n_i;
+      end
+    end
+  end
+
+  // The asynchronous termination inputs as the last falling edge sampled them,
+  // in positive logic; AVEC stays active low. Only an interrupt acknowledge
+  // cycle means anything by AVEC -- UM 7.1.7.
   logic berr_s, halt_s, avec_s;
-  logic sterm_s, cback_s, ciin_s;
-  assign berr_s  = ~berr_n_i;
-  // AVEC is active low and is sampled on the same edge as DSACK. Only an
-  // interrupt acknowledge cycle means anything by it -- UM 7.1.7.
-  assign avec_s  = avec_n_i;
-  assign halt_s  = ~halt_n_i;
-  assign sterm_s = ~sterm_n_i;
-  assign cback_s = ~cback_n_i;
-  assign ciin_s  = ~ciin_n_i;
+  assign berr_s = ~berr_nf;
+  assign halt_s = ~halt_nf;
+  assign avec_s = avec_nf;
 
   // The burst goes on past the long word being latched at this falling edge.
   // UM 7.3.7: "burst mode is only initiated if both of these signals [CBREQ and
   // CBACK] are asserted for a synchronous cycle"; it is aborted by "CIIN
   // asserted, BERR asserted, or CBACK negated prematurely"; and "the MC68030
-  // allows a burst of as many as four long words".
-  logic burst_go;
-  assign burst_go = cyc_brq && sterm_q && cback_q && !ciin_q && !berr_s
-                 && (beat_q < 3'd3);
+  // allows a burst of as many as four long words". The falling edge's next
+  // state, for a given BERR: the only pin it reads (st_nx0, st_nx1, below).
+  //
+  // The if/else inside each case item is not a style choice: iverilog rejects a
+  // ternary of two enum values assigned to an enum variable with "This assignment
+  // requires an explicit cast" (doc/coding-standard.md, measured).
+  function automatic rd68031_pkg::bus_state_e st_n_next(
+      input rd68031_pkg::bus_state_e p, input rd68031_pkg::bus_state_e n,
+      input logic sterm, input logic cback, input logic ciin, input logic brq,
+      input logic [2:0] beat, input logic berr);
+    logic go;
+    go = brq && sterm && cback && !ciin && !berr && (beat < 3'd3);
+    st_n_next = n;
+    unique case (p)
+      rd68031_pkg::ST_S0:   st_n_next = rd68031_pkg::ST_S1;
+      rd68031_pkg::ST_S2: begin
+        if (!sterm)      st_n_next = rd68031_pkg::ST_S3;
+        else if (go)     st_n_next = rd68031_pkg::ST_BL;
+        else             st_n_next = rd68031_pkg::ST_S5;
+      end
+      rd68031_pkg::ST_S4:   st_n_next = rd68031_pkg::ST_S5;
+      // A cycle the MMU refused ends here, with no strobe ever asserted.
+      rd68031_pkg::ST_ABT:  st_n_next = rd68031_pkg::ST_S5;
+      rd68031_pkg::ST_WH: begin
+        if (!sterm)      st_n_next = rd68031_pkg::ST_WL;
+        else if (go)     st_n_next = rd68031_pkg::ST_BL;
+        else             st_n_next = rd68031_pkg::ST_S5;
+      end
+      // A burst beat. BERR recognised here, with or without STERM, ends the
+      // burst (UM 7.5.1: "when a bus error occurs after the burst mode has been
+      // entered ... the processor terminates the burst operation").
+      rd68031_pkg::ST_BH: begin
+        if (!sterm && !berr) st_n_next = rd68031_pkg::ST_BW;
+        else if (go)         st_n_next = rd68031_pkg::ST_BL;
+        else                 st_n_next = rd68031_pkg::ST_S5;
+      end
+      default:              st_n_next = rd68031_pkg::ST_IDLE;
+    endcase
+  endfunction
 
   // The if/else inside each case item is not a style choice: iverilog rejects a
   // ternary of two enum values assigned to an enum variable with "This assignment
@@ -917,47 +1011,59 @@ module rd68032_biu #(
   // synchronous cycle may have been terminated, and BH is where a burst beat is:
   // "once STERM is recognized, data is latched on the next falling edge of the
   // clock (corresponding to the beginning of S3)" (UM 7.3.4 state 2).
+  // Here it is two: what the falling edge does if BERR is negated (st_nx0) and
+  // if it is asserted (st_nx1). They differ only in a synchronous cycle's and
+  // a burst beat's states (st_n_next); the sample picks one (st_n, below).
+  rd68031_pkg::bus_state_e st_nx0, st_nx1;
   always_comb begin
-    st_n_nxt = st_n;
-    unique case (st_p)
-      rd68031_pkg::ST_S0:   st_n_nxt = rd68031_pkg::ST_S1;
-      rd68031_pkg::ST_S2: begin
-        if (!sterm_q)      st_n_nxt = rd68031_pkg::ST_S3;
-        else if (burst_go) st_n_nxt = rd68031_pkg::ST_BL;
-        else               st_n_nxt = rd68031_pkg::ST_S5;
-      end
-      rd68031_pkg::ST_S4:   st_n_nxt = rd68031_pkg::ST_S5;
-      // A cycle the MMU refused ends here, with no strobe ever asserted.
-      rd68031_pkg::ST_ABT:  st_n_nxt = rd68031_pkg::ST_S5;
-      rd68031_pkg::ST_WH: begin
-        if (!sterm_q)      st_n_nxt = rd68031_pkg::ST_WL;
-        else if (burst_go) st_n_nxt = rd68031_pkg::ST_BL;
-        else               st_n_nxt = rd68031_pkg::ST_S5;
-      end
-      // A burst beat. BERR recognised here, with or without STERM, ends the
-      // burst (UM 7.5.1: "when a bus error occurs after the burst mode has been
-      // entered ... the processor terminates the burst operation").
-      rd68031_pkg::ST_BH: begin
-        if (!sterm_q && !berr_s) st_n_nxt = rd68031_pkg::ST_BW;
-        else if (burst_go)       st_n_nxt = rd68031_pkg::ST_BL;
-        else                     st_n_nxt = rd68031_pkg::ST_S5;
-      end
-      default:              st_n_nxt = rd68031_pkg::ST_IDLE;
-    endcase
+    st_nx0 = st_n_next(st_p, st_n, sterm_q, cback_q, ciin_q, cyc_brq, beat_q, 1'b0);
+    st_nx1 = st_n_next(st_p, st_n, sterm_q, cback_q, ciin_q, cyc_brq, beat_q, 1'b1);
   end
 
   // The falling edge that latches a long word and ends a synchronous transfer --
-  // the first cycle's, or a burst beat's.
-  logic syn_edge;
-  assign syn_edge = ((st_p == rd68031_pkg::ST_S2) || (st_p == rd68031_pkg::ST_WH)
-                     || (st_p == rd68031_pkg::ST_BH))
-                 && ((st_n_nxt == rd68031_pkg::ST_S5)
-                     || (st_n_nxt == rd68031_pkg::ST_BL));
+  // the first cycle's, or a burst beat's -- for each BERR.
+  logic syn_st, syn_edge0, syn_edge1;
+  assign syn_st    = (st_p == rd68031_pkg::ST_S2) || (st_p == rd68031_pkg::ST_WH)
+                  || (st_p == rd68031_pkg::ST_BH);
+  assign syn_edge0 = syn_st && ((st_nx0 == rd68031_pkg::ST_S5) || (st_nx0 == rd68031_pkg::ST_BL));
+  assign syn_edge1 = syn_st && ((st_nx1 == rd68031_pkg::ST_S5) || (st_nx1 == rd68031_pkg::ST_BL));
 
   // The rising edge that consumes a transfer: the end of S5, or the end of a
   // burst beat's BL.
   logic beat_end;
   assign beat_end = (st_n == rd68031_pkg::ST_S5) || (st_n == rd68031_pkg::ST_BL);
+
+  // The synchronous inputs. STERM is tested at the start of S2 and on every
+  // rising edge after it while the cycle waits (UM 7.3.4 state 2), and at the
+  // start of each burst beat (UM 7.3.7 state 4); CBACK and CIIN are latched
+  // with it. A cycle DSACKx is ending has its CIIN latched "on the rising edge
+  // of bus cycle state 4" (UM 7.2.9). CIIN "is ignored during write cycles"
+  // (UM 5.7.1).
+  //
+  // RD68031 loads sterm_q, cback_q and ciin_q from the pins on that edge. Here
+  // the pins are sampled alone (sterm_nr and the others, above) and what the
+  // edge does with them is registered beside them, for one core clock
+  // (syn_clr_q, syn_ld_q, syn_s4_q, syn_rw_q); the three are that, applied to
+  // the samples, and are held from the next core clock on (*_hold). The same
+  // values, from just after the same edge (X6).
+  logic syn_clr_q, syn_ld_q, syn_s4_q, syn_rw_q;
+  logic sterm_hold, cback_hold, ciin_hold;
+  always_comb begin
+    sterm_q = sterm_hold;
+    cback_q = cback_hold;
+    ciin_q  = ciin_hold;
+    if (syn_clr_q) begin
+      sterm_q = 1'b0;
+      cback_q = 1'b0;
+      ciin_q  = 1'b0;
+    end else if (syn_ld_q) begin
+      sterm_q = !sterm_nr;
+      cback_q = !sterm_nr && !cback_nr;
+      ciin_q  = !sterm_nr && !ciin_nr && syn_rw_q;
+    end else if (syn_s4_q) begin
+      ciin_q  = !ciin_nr && syn_rw_q;
+    end
+  end
 
   // ==========================================================================
   // Dynamic bus sizing -- UM 7.2.1, Tables 7-1, 7-4, 7-5, 7-6 and 7-7
@@ -980,12 +1086,21 @@ module rd68032_biu #(
   // The port size of a DSACK cycle is taken one clock after the edge that
   // recognised DSACK, at the falling edge that latches the data -- see the
   // falling-edge block. In the half clock before that edge (S4, after the
-  // rising edge that entered it) it is the pins themselves, for early_q, the
-  // only register clocked on that edge that reads it; no rising-edge register
-  // ever sees this arm, because st_n is S5 again before the next rising edge.
+  // rising edge that entered it) RD68031 reads the pins themselves, for
+  // early_q, the only register clocked on that edge that reads it; no
+  // rising-edge register ever sees this arm, because st_n is S5 again before
+  // the next rising edge.
+  //
+  // RD68032 takes them from the rising edge that entered S4 instead (dsack_e,
+  // X6), so that the pins reach one register and no logic. It is the same
+  // value on any bus the manual allows: both DSACKx are valid within
+  // specification 31A (7 to 10 ns) of the first one's assertion, which was at
+  // least specification 47A before the falling edge that recognised it, a
+  // half clock before this rising edge; and they are held until AS is
+  // negated (specification 28), which is after the latching edge.
   logic [1:0] dsack_port;
   assign dsack_port = ((st_p == rd68031_pkg::ST_S4) && (st_n != rd68031_pkg::ST_S5))
-                    ? dsack_n_i : dsack_q;
+                    ? dsack_e : dsack_q;
 
   assign port_code = sterm_q ? rd68031_pkg::DSACK_32 : dsack_port;
 
@@ -1450,15 +1565,19 @@ module rd68032_biu #(
   logic ecs_q;      // the rising edge entering S0 has passed
   logic ocs_q;      // ... and it began an operand
   logic doe_q;      // write data driven: a rising-edge register
-  logic [2:0] beat_nxt;
+  logic [2:0] beat_nxt0, beat_nxt1;
 
   // The long words latched so far, as the coming falling edge leaves them: none
-  // at the start of a cycle, one more on each edge that latches one. A
-  // continuous assignment: written as an always_comb, this crashes iverilog 12
-  // (ivl_nexus_ptrs: Assertion `net' failed) -- doc/coding-standard.md.
-  assign beat_nxt = (st_n_nxt == rd68031_pkg::ST_S1) ? 3'd0
-                  : ((st_n_nxt == rd68031_pkg::ST_S5) || (st_n_nxt == rd68031_pkg::ST_BL))
-                    ? (beat_q + 3'd1) : beat_q;
+  // at the start of a cycle, one more on each edge that latches one -- for each
+  // BERR (st_nx0, st_nx1). A continuous assignment: written as an always_comb,
+  // this crashes iverilog 12 (ivl_nexus_ptrs: Assertion `net' failed) --
+  // doc/coding-standard.md.
+  assign beat_nxt0 = (st_nx0 == rd68031_pkg::ST_S1) ? 3'd0
+                   : ((st_nx0 == rd68031_pkg::ST_S5) || (st_nx0 == rd68031_pkg::ST_BL))
+                     ? (beat_q + 3'd1) : beat_q;
+  assign beat_nxt1 = (st_nx1 == rd68031_pkg::ST_S1) ? 3'd0
+                   : ((st_nx1 == rd68031_pkg::ST_S5) || (st_nx1 == rd68031_pkg::ST_BL))
+                     ? (beat_q + 3'd1) : beat_q;
 
   // ==========================================================================
   // Starting a cycle, and starting an operand
@@ -2137,9 +2256,6 @@ module rd68032_biu #(
       cyc_rw     <= 1'b1;
       cyc_brq    <= 1'b0;
       cyc_ciout  <= 1'b0;
-      sterm_q    <= 1'b0;
-      cback_q    <= 1'b0;
-      ciin_q     <= 1'b0;
       ecs_q      <= 1'b0;
       ocs_q      <= 1'b0;
       doe_q      <= 1'b0;
@@ -2236,25 +2352,9 @@ module rd68032_biu #(
                            || (st_p_nxt == rd68031_pkg::ST_S4)
                            || (st_p_nxt == rd68031_pkg::ST_WH));
 
-      // The synchronous inputs. STERM is tested at the start of S2 and on every
-      // rising edge after it while the cycle waits (UM 7.3.4 state 2), and at
-      // the start of each burst beat (UM 7.3.7 state 4); CBACK and CIIN are
-      // latched with it. A cycle DSACKx is ending has its CIIN latched "on the
-      // rising edge of bus cycle state 4" (UM 7.2.9). CIIN "is ignored during
-      // write cycles" (UM 5.7.1).
-      if (nx_s0) begin
-        sterm_q <= 1'b0;
-        cback_q <= 1'b0;
-        ciin_q  <= 1'b0;
-      end else if ((st_p_nxt == rd68031_pkg::ST_S2)
-                   || (st_p_nxt == rd68031_pkg::ST_WH)
-                   || (st_p_nxt == rd68031_pkg::ST_BH)) begin
-        sterm_q <= sterm_s;
-        cback_q <= sterm_s && cback_s;
-        ciin_q  <= sterm_s && ciin_s && cyc_rw;
-      end else if (st_p_nxt == rd68031_pkg::ST_S4) begin
-        ciin_q  <= ciin_s && cyc_rw;
-      end
+      // The synchronous inputs: sterm_q, cback_q and ciin_q, from the samples
+      // sterm_nr, cback_nr and ciin_nr and what this edge says to do with
+      // them (syn_ld_q, below; X6).
 
       // The rising edge that consumes a transfer -- the end of S5, or the end
       // of a burst beat. Take the bytes it moved and advance the residual.
@@ -2566,53 +2666,44 @@ module rd68032_biu #(
     else if (en_f) bg_n_o <= ~arb_g_of(arb);
   end
 
+  // The falling-edge registers (X6). RD68031's falling-edge block, which reads
+  // the pins, is here three parts, with the same values on the same edges:
+  //
+  //   - what depends only on BERR -- the falling-edge state and what follows
+  //     it: AS, DS, CBREQ, the beat count, the early retire -- is two
+  //     registers, the value for BERR negated (*0) and for BERR asserted (*1);
+  //     berr_s, the sample of the same edge, picks one;
+  //   - the verdict (term_*), the port size (dsack_q) and the data latch
+  //     (d_latched) are what RD68031's block does, applied to the samples and
+  //     to the conditions registered with them for one core clock (tf_*), over
+  //     what they held before the edge (*_hold);
+  //   - retry_clear, BERR and HALT both negated, is the two samples.
+  //
+  // Every register here still takes its value from the reset branch.
+  rd68031_pkg::bus_state_e st_n0, st_n1;
+  logic [2:0] beat_q0, beat_q1;
+  logic       as_win0, as_win1, ds_q0, ds_q1, cbreq_q0, cbreq_q1;
+  logic       early_q0;
+  logic       smp_seen;    // a falling edge has been sampled since the reset
+
   always_ff @(posedge clk or negedge eng_rst_nn) begin
     if (!eng_rst_nn) begin
-      st_n      <= rd68031_pkg::ST_IDLE;
-      dsack_q   <= rd68031_pkg::DSACK_WAIT;
-      term_q    <= 1'b0;
-      term_err  <= 1'b0;
-      term_rty  <= 1'b0;
-      term_avc  <= 1'b0;
-      term_hlt  <= 1'b0;
-      term_syn  <= 1'b0;
-      term_bfe  <= 1'b0;
-      beat_q    <= 3'd0;
-      as_win    <= 1'b0;
-      ds_q      <= 1'b0;
-      cbreq_q   <= 1'b0;
-      d_latched <= '0;
-      early_q   <= 1'b0;
-      retry_clr_q <= 1'b1;
+      st_n0    <= rd68031_pkg::ST_IDLE;
+      st_n1    <= rd68031_pkg::ST_IDLE;
+      beat_q0  <= 3'd0;
+      beat_q1  <= 3'd0;
+      as_win0  <= 1'b0;
+      as_win1  <= 1'b0;
+      ds_q0    <= 1'b0;
+      ds_q1    <= 1'b0;
+      cbreq_q0 <= 1'b0;
+      cbreq_q1 <= 1'b0;
+      early_q0 <= 1'b0;
+      smp_seen <= 1'b0;
     end else if (en_f) begin
-      st_n <= st_n_nxt;
-
-      // BERR and HALT both negated, for the end of a retry -- see retry_clear.
-      retry_clr_q <= berr_n_i && halt_n_i;
-
-      // The rising edge that ended S5, or a burst beat's BL, has consumed the
-      // verdict; clear it for the next transfer. A retried cycle keeps nothing
-      // either: UM 7.5.2 reruns it from the same access information, and the
-      // rerun takes its own samples. This comes first, so that a burst beat
-      // being latched on this same edge writes its own verdict over it.
-      if ((st_n == rd68031_pkg::ST_S5) || (st_n == rd68031_pkg::ST_BL)) begin
-        term_q   <= 1'b0;
-        term_err <= 1'b0;
-        term_rty <= 1'b0;
-        term_avc <= 1'b0;
-        term_hlt <= 1'b0;
-        term_syn <= 1'b0;
-        term_bfe <= 1'b0;
-      end
-
-      // A cycle the MMU refused: its verdict is a bus error, given on the edge
-      // that takes it to S5 -- UM 8.1.2, "a bus error exception also occurs
-      // when the MMU detects that a successful address translation is not
-      // possible". Nothing else on this edge samples anything for it.
-      if (st_p == rd68031_pkg::ST_ABT) begin
-        term_q   <= 1'b1;
-        term_err <= 1'b1;
-      end
+      st_n0 <= st_nx0;
+      st_n1 <= st_nx1;
+      smp_seen <= 1'b1;
 
       // Decided on the edge entering S5, which is where the last sample is
       // taken: after it nothing can turn this cycle into a bus error or a retry,
@@ -2624,15 +2715,18 @@ module rd68032_biu #(
       // Not when the operand ends short of its last byte because that hit in
       // the data cache, nor on a cycle completing a cache entry, nor when one
       // is about to follow -- a cachable read whose port turned out narrower
-      // than 32 bits (UM 6.1.3.1); the ordinary acknowledge takes those.
-      early_q <= (st_n_nxt == rd68031_pkg::ST_S5) && op_active && !op_isfetch
-              && !op_posted && !op_istw && (st_p != rd68031_pkg::ST_ABT)
-              && (beat_q == 3'd0)
-              && !term_err && !term_rty && !berr_s && (op_rem == xfer_n)
-              && !cyc_fill && (op_tail == 3'd0)
-              && !(op_fillc && !cyc_ciout && (port_code != rd68031_pkg::DSACK_32));
+      // than 32 bits (UM 6.1.3.1); the ordinary acknowledge takes those. Not
+      // with BERR asserted, either: so there is no early_q1, and early_q is
+      // early_q0 with BERR negated.
+      early_q0 <= (st_nx0 == rd68031_pkg::ST_S5) && op_active && !op_isfetch
+               && !op_posted && !op_istw && (st_p != rd68031_pkg::ST_ABT)
+               && (beat_q == 3'd0)
+               && !term_err && !term_rty && (op_rem == xfer_n)
+               && !cyc_fill && (op_tail == 3'd0)
+               && !(op_fillc && !cyc_ciout && (port_code != rd68031_pkg::DSACK_32));
 
-      beat_q <= (st_p == rd68031_pkg::ST_ABT) ? 3'd1 : beat_nxt;
+      beat_q0 <= (st_p == rd68031_pkg::ST_ABT) ? 3'd1 : beat_nxt0;
+      beat_q1 <= (st_p == rd68031_pkg::ST_ABT) ? 3'd1 : beat_nxt1;
 
       // AS, DS and CBREQ move on falling edges only.
       //
@@ -2651,76 +2745,217 @@ module rd68032_biu #(
       // negated with it -- or, in a full burst, "during S7", once the third
       // long word is latched, "indicating that the MC68030 only requests one
       // more long word" (UM 7.3.7).
-      as_win  <= as_set(st_n_nxt);
-      ds_q    <= cyc_rw ? as_set(st_n_nxt)
-                        : ((st_n_nxt == rd68031_pkg::ST_S3)
-                           || (st_n_nxt == rd68031_pkg::ST_WL));
-      cbreq_q <= cyc_brq && as_set(st_n_nxt) && (beat_nxt < 3'd3);
+      as_win0  <= as_set(st_nx0);
+      as_win1  <= as_set(st_nx1);
+      ds_q0    <= cyc_rw ? as_set(st_nx0)
+                         : ((st_nx0 == rd68031_pkg::ST_S3) || (st_nx0 == rd68031_pkg::ST_WL));
+      ds_q1    <= cyc_rw ? as_set(st_nx1)
+                         : ((st_nx1 == rd68031_pkg::ST_S3) || (st_nx1 == rd68031_pkg::ST_WL));
+      cbreq_q0 <= cyc_brq && as_set(st_nx0) && (beat_nxt0 < 3'd3);
+      cbreq_q1 <= cyc_brq && as_set(st_nx1) && (beat_nxt1 < 3'd3);
+    end
+  end
 
-      // The asynchronous sample: entering S3, and again at every ST_WL while
-      // waiting.
-      if (st_n_nxt == rd68031_pkg::ST_S3 || st_n_nxt == rd68031_pkg::ST_WL) begin
-        if (berr_s && halt_s) begin
-          term_q   <= 1'b1;  term_rty <= 1'b1;               // case 5
-        end else if (berr_s) begin
-          term_q   <= 1'b1;  term_err <= 1'b1;               // case 3
-        end else if (!avec_s && cyc_iack) begin
-          // UM 7.4.1.2 and 7.1.7: AVEC terminates an interrupt acknowledge
-          // cycle in place of DSACK or STERM and says "use the autovector for
-          // this level". It is sampled on the same edge as DSACK. On any other
-          // cycle it is not a termination at all -- UM 7.1.7, "AVEC is ignored
-          // during all other bus cycles" -- and the cycle waits for DSACK: a
-          // board that ties AVEC low to autovector everything must still get
-          // its wait states. Ending the cycle on it lost the writes of a
-          // Sun-3/60 replica's PROM (RD68021 doc/bugs-found.md).
-          term_q   <= 1'b1;  term_avc <= 1'b1;
-        end else if (dsack_n_i != rd68031_pkg::DSACK_WAIT) begin
-          term_q   <= 1'b1;  term_hlt <= halt_s;             // cases 1 and 2
-        end else begin
-          term_q   <= 1'b0;
-        end
+  always_comb begin
+    if (berr_s) st_n = st_n1;
+    else        st_n = st_n0;
+  end
+  assign beat_q  = berr_s ? beat_q1  : beat_q0;
+  assign as_win  = berr_s ? as_win1  : as_win0;
+  assign ds_q    = berr_s ? ds_q1    : ds_q0;
+  assign cbreq_q = berr_s ? cbreq_q1 : cbreq_q0;
+  assign early_q = early_q0 && !berr_s;
+
+  // BERR and HALT both negated, for the end of a retry -- see retry_clear. As
+  // the last falling edge sampled them, and negated until the first one after
+  // a reset, as RD68031's register is.
+  assign retry_clear = !smp_seen || (berr_nf && halt_nf);
+
+  // The verdict, the port size and the data latch. What the falling edge does
+  // with the samples, registered with them for the one core clock after it
+  // (tf_*: zero on every other); the three are that, applied over what they
+  // held before the edge (*_hold, every core clock).
+  logic tf_clr;      // the rising edge that ended S5 or BL consumed the verdict
+  logic tf_abt;      // a cycle the MMU refused
+  logic tf_asy;      // the asynchronous sample: entering S3, or WL
+  logic tf_sec;      // Table 7-8's second sample: S4 into S5
+  logic tf_syn0, tf_syn1;   // a synchronous transfer's verdict, for each BERR
+  logic tf_lat0, tf_lat1;   // a long word latched, for each BERR
+  logic tf_bh;       // ... in a burst beat
+  logic tf_iack;     // the cycle is an interrupt acknowledge
+  logic tf_sterm;    // STERM as the rising edge before saw it
+  logic term_q_h, term_err_h, term_rty_h, term_avc_h, term_hlt_h, term_syn_h, term_bfe_h;
+  logic [1:0]  dsack_hold;
+  logic [31:0] d_hold;
+
+  always_ff @(posedge clk or negedge eng_rst_nn) begin
+    if (!eng_rst_nn) begin
+      tf_clr     <= 1'b0;
+      tf_abt     <= 1'b0;
+      tf_asy     <= 1'b0;
+      tf_sec     <= 1'b0;
+      tf_syn0    <= 1'b0;
+      tf_syn1    <= 1'b0;
+      tf_lat0    <= 1'b0;
+      tf_lat1    <= 1'b0;
+      tf_bh      <= 1'b0;
+      tf_iack    <= 1'b0;
+      tf_sterm   <= 1'b0;
+      term_q_h   <= 1'b0;
+      term_err_h <= 1'b0;
+      term_rty_h <= 1'b0;
+      term_avc_h <= 1'b0;
+      term_hlt_h <= 1'b0;
+      term_syn_h <= 1'b0;
+      term_bfe_h <= 1'b0;
+      dsack_hold <= rd68031_pkg::DSACK_WAIT;
+      d_hold     <= '0;
+    end else begin
+      tf_clr   <= en_f && ((st_n == rd68031_pkg::ST_S5) || (st_n == rd68031_pkg::ST_BL));
+      tf_abt   <= en_f && (st_p == rd68031_pkg::ST_ABT);
+      tf_asy   <= en_f && ((st_nx0 == rd68031_pkg::ST_S3) || (st_nx0 == rd68031_pkg::ST_WL));
+      tf_sec   <= en_f && (st_p == rd68031_pkg::ST_S4) && (st_nx0 == rd68031_pkg::ST_S5);
+      tf_syn0  <= en_f && syn_edge0;
+      tf_syn1  <= en_f && syn_edge1;
+      tf_lat0  <= en_f && ((st_nx0 == rd68031_pkg::ST_S5) || (st_nx0 == rd68031_pkg::ST_BL));
+      tf_lat1  <= en_f && ((st_nx1 == rd68031_pkg::ST_S5) || (st_nx1 == rd68031_pkg::ST_BL));
+      tf_bh    <= st_p == rd68031_pkg::ST_BH;
+      tf_iack  <= cyc_iack;
+      tf_sterm <= sterm_q;
+      term_q_h   <= term_q;
+      term_err_h <= term_err;
+      term_rty_h <= term_rty;
+      term_avc_h <= term_avc;
+      term_hlt_h <= term_hlt;
+      term_syn_h <= term_syn;
+      term_bfe_h <= term_bfe;
+      dsack_hold <= dsack_q;
+      d_hold     <= d_latched;
+    end
+  end
+
+  // RD68031's falling-edge block, in its order: a later step overrides an
+  // earlier one, and every test of a verdict reads the one from before the
+  // edge (the *_h).
+  always_comb begin
+    term_q   = term_q_h;
+    term_err = term_err_h;
+    term_rty = term_rty_h;
+    term_avc = term_avc_h;
+    term_hlt = term_hlt_h;
+    term_syn = term_syn_h;
+    term_bfe = term_bfe_h;
+
+    // The rising edge that ended S5, or a burst beat's BL, has consumed the
+    // verdict; clear it for the next transfer. A retried cycle keeps nothing
+    // either: UM 7.5.2 reruns it from the same access information, and the
+    // rerun takes its own samples. This comes first, so that a burst beat
+    // being latched on this same edge writes its own verdict over it.
+    if (tf_clr) begin
+      term_q   = 1'b0;
+      term_err = 1'b0;
+      term_rty = 1'b0;
+      term_avc = 1'b0;
+      term_hlt = 1'b0;
+      term_syn = 1'b0;
+      term_bfe = 1'b0;
+    end
+
+    // A cycle the MMU refused: its verdict is a bus error, given on the edge
+    // that takes it to S5 -- UM 8.1.2, "a bus error exception also occurs
+    // when the MMU detects that a successful address translation is not
+    // possible". Nothing else on this edge samples anything for it.
+    if (tf_abt) begin
+      term_q   = 1'b1;
+      term_err = 1'b1;
+    end
+
+    // The asynchronous sample: entering S3, and again at every ST_WL while
+    // waiting.
+    if (tf_asy) begin
+      if (berr_s && halt_s) begin
+        term_q   = 1'b1;  term_rty = 1'b1;                   // case 5
+      end else if (berr_s) begin
+        term_q   = 1'b1;  term_err = 1'b1;                   // case 3
+      end else if (!avec_s && tf_iack) begin
+        // UM 7.4.1.2 and 7.1.7: AVEC terminates an interrupt acknowledge
+        // cycle in place of DSACK or STERM and says "use the autovector for
+        // this level". It is sampled on the same edge as DSACK. On any other
+        // cycle it is not a termination at all -- UM 7.1.7, "AVEC is ignored
+        // during all other bus cycles" -- and the cycle waits for DSACK: a
+        // board that ties AVEC low to autovector everything must still get
+        // its wait states. Ending the cycle on it lost the writes of a
+        // Sun-3/60 replica's PROM (RD68021 doc/bugs-found.md).
+        term_q   = 1'b1;  term_avc = 1'b1;
+      end else if (dsack_f != rd68031_pkg::DSACK_WAIT) begin
+        term_q   = 1'b1;  term_hlt = halt_s;                 // cases 1 and 2
+      end else begin
+        term_q   = 1'b0;
       end
+    end
 
-      // A long word is latched: at the end of S4 (UM 7.3.1 state 4), or at the
-      // falling edge after STERM (UM 7.3.4 state 2, 7.3.7 state 4). "During a
-      // read cycle, the data is latched by the processor on the last falling
-      // edge of the clock for that bus cycle" (UM 7.1.4).
-      if ((st_n_nxt == rd68031_pkg::ST_S5) || (st_n_nxt == rd68031_pkg::ST_BL))
-        d_latched <= d_i;
+    // Table 7-8's second sample, for a cycle DSACKx ended. It applies only to
+    // a cycle that terminated normally -- a cycle already in error does not get
+    // a second verdict.
+    if (tf_sec && !term_err_h && !term_rty_h) begin
+      if (berr_s && halt_s)   term_rty = 1'b1;               // case 6
+      else if (berr_s)        term_err = 1'b1;               // case 4
+    end
 
-      // Table 7-8's second sample, for a cycle DSACKx ended. It applies only to
-      // a cycle that terminated normally -- a cycle already in error does not get
-      // a second verdict. The port size is taken here too, one clock after the
-      // recognising edge -- specification 31A, above.
-      if ((st_p == rd68031_pkg::ST_S4) && (st_n_nxt == rd68031_pkg::ST_S5)) begin
-        dsack_q <= dsack_n_i;
-        if (!term_err && !term_rty) begin
-          if (berr_s && halt_s)   term_rty <= 1'b1;          // case 6
-          else if (berr_s)        term_err <= 1'b1;          // case 4
-        end
+    // The verdict of a synchronous transfer.
+    if (berr_s ? tf_syn1 : tf_syn0) begin
+      term_q = 1'b1;
+      if (tf_bh) begin
+        // A burst fill beat. UM 7.5.1: "the cache entry corresponding to that
+        // cycle is marked invalid, but the processor does not take an
+        // exception"; and UM 7.5.2: BERR with HALT "during the second, third,
+        // or fourth cycle of a burst operation does not cause a retry
+        // operation" -- it "causes independent BERR and HALT operations".
+        // BERR without STERM ends a beat too.
+        term_syn = tf_sterm;
+        term_bfe = berr_s;
+        term_hlt = halt_s;
+      end else begin
+        // The first cycle: Table 7-9. HALT alone is case 2.
+        term_syn = 1'b1;
+        if (berr_s && halt_s)   term_rty = 1'b1;             // cases 5 and 6
+        else if (berr_s)        term_err = 1'b1;             // cases 3 and 4
+        else                    term_hlt = halt_s;           // cases 1 and 2
       end
+    end
+  end
 
-      // The verdict of a synchronous transfer.
-      if (syn_edge) begin
-        term_q <= 1'b1;
-        if (st_p == rd68031_pkg::ST_BH) begin
-          // A burst fill beat. UM 7.5.1: "the cache entry corresponding to that
-          // cycle is marked invalid, but the processor does not take an
-          // exception"; and UM 7.5.2: BERR with HALT "during the second, third,
-          // or fourth cycle of a burst operation does not cause a retry
-          // operation" -- it "causes independent BERR and HALT operations".
-          // BERR without STERM ends a beat too.
-          term_syn <= sterm_q;
-          term_bfe <= berr_s;
-          term_hlt <= halt_s;
-        end else begin
-          // The first cycle: Table 7-9. HALT alone is case 2.
-          term_syn <= 1'b1;
-          if (berr_s && halt_s)   term_rty <= 1'b1;          // cases 5 and 6
-          else if (berr_s)        term_err <= 1'b1;          // cases 3 and 4
-          else                    term_hlt <= halt_s;        // cases 1 and 2
-        end
-      end
+  // The port size, taken at the second sample, one clock after the recognising
+  // edge -- specification 31A, above.
+  assign dsack_q = tf_sec ? dsack_f : dsack_hold;
+
+  // A long word is latched: at the end of S4 (UM 7.3.1 state 4), or at the
+  // falling edge after STERM (UM 7.3.4 state 2, 7.3.7 state 4). "During a
+  // read cycle, the data is latched by the processor on the last falling
+  // edge of the clock for that bus cycle" (UM 7.1.4).
+  assign d_latched = (berr_s ? tf_lat1 : tf_lat0) ? d_f : d_hold;
+
+  // The synchronous inputs' flags and holds (sterm_q, above): RD68031's reset,
+  // eng_rst_n.
+  always_ff @(posedge clk or negedge eng_rst_n) begin
+    if (!eng_rst_n) begin
+      syn_clr_q  <= 1'b0;
+      syn_ld_q   <= 1'b0;
+      syn_s4_q   <= 1'b0;
+      syn_rw_q   <= 1'b1;
+      sterm_hold <= 1'b0;
+      cback_hold <= 1'b0;
+      ciin_hold  <= 1'b0;
+    end else begin
+      syn_clr_q  <= en_r && nx_s0;
+      syn_ld_q   <= en_r && !nx_s0
+                 && ((st_p_nxt == rd68031_pkg::ST_S2) || (st_p_nxt == rd68031_pkg::ST_WH)
+                     || (st_p_nxt == rd68031_pkg::ST_BH));
+      syn_s4_q   <= en_r && !nx_s0 && (st_p_nxt == rd68031_pkg::ST_S4);
+      syn_rw_q   <= cyc_rw;
+      sterm_hold <= sterm_q;
+      cback_hold <= cback_q;
+      ciin_hold  <= ciin_q;
     end
   end
 
@@ -2749,19 +2984,30 @@ module rd68032_biu #(
   // edge is dben_of() of the states after that edge. At the rising edge into S0
   // it is negated whatever the direction, which is what lets the new cycle's
   // R/W, latched on that same edge, not matter there.
-  logic dben_q, dben_rise, dben_fall, dben_tp, dben_tn;
+  //
+  // Its falling-edge value depends on BERR through the falling-edge state, so
+  // it is two, as st_n is (X6): u_dben for BERR negated, u_dben1 for BERR
+  // asserted, the sample picking one. Both take the same value at a rising
+  // edge, when the sample does not move.
+  logic dben_q, dben_q0, dben_q1, dben_rise, dben_fall0, dben_fall1;
   always_comb begin
     if (nx_s0) dben_rise = 1'b0;
     else                                dben_rise = dben_of(st_p_nxt, st_n, cyc_rw);
-    dben_fall = dben_of(st_p, st_n_nxt, cyc_rw);
+    dben_fall0 = dben_of(st_p, st_nx0, cyc_rw);
+    dben_fall1 = dben_of(st_p, st_nx1, cyc_rw);
   end
-  assign dben_tp   = dben_rise ^ dben_q;
-  assign dben_tn   = dben_fall ^ dben_q;
 
   rd68032_dedge_ff #(.RESET_VAL (1'b0)) u_dben (
       .clk (clk), .en_r (en_r), .en_f (en_f), .rst_n (eng_rst_nn),
-      .toggle_p (dben_tp), .toggle_n (dben_tn),
-      .q (dben_q));
+      .toggle_p (dben_rise ^ dben_q0), .toggle_n (dben_fall0 ^ dben_q0),
+      .q (dben_q0));
+
+  rd68032_dedge_ff #(.RESET_VAL (1'b0)) u_dben1 (
+      .clk (clk), .en_r (en_r), .en_f (en_f), .rst_n (eng_rst_nn),
+      .toggle_p (dben_rise ^ dben_q1), .toggle_n (dben_fall1 ^ dben_q1),
+      .q (dben_q1));
+
+  assign dben_q = berr_s ? dben_q1 : dben_q0;
 
   assign dben_n_o = ~dben_q;
 

@@ -232,6 +232,10 @@ make VARIANT=rd68032 N=4 sim            # N=4 (build/rd68032-n4)
 make VARIANT=rd68032 COMPAT=1 sim       # the compatibility mode: RD68031's pins
 make VARIANT=rd68032 impl               # Vivado, the two clocks (PERIOD_CORE=20 ns)
 make VARIANT=rd68032 quartus            # Quartus, Cyclone V, the same two clocks
+make VARIANT=rd68032 fpga               # in context, the MMCM, the pins against the
+                                        # MC68030's 20 MHz grade (BUS_PERIOD=50 ns)
+make VARIANT=rd68032 fpga-quartus       # ... Cyclone V, or MAX 10 (AFAMILY=, APART=)
+make VARIANT=rd68032 fpga-sim           # the FPGA wrapper simulated, against core_pins_tb
 make VARIANT=rd68032 cycles             # its own table: build/rd68032-n<N>/cycles32.md
 python3 tools/fork_diff.py              # RD68031 changes the forks lack
 ```
