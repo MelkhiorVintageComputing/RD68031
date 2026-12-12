@@ -72,6 +72,16 @@ CYCLES_DOC := doc/timing-divergences.md
 IMPLARGS :=
 # ... and `make quartus`'s.
 QUARTUSARGS :=
+# MAME's Sun-3/80 (M14): MAME, its ROMs, the disks and the m68030's runs live
+# under BASEBUILD and are shared; the core's shared object is built in BUILD,
+# with MAMEVARS, and its runs are named MAMERUN, on ports of their own, so that
+# a variant's runs and RD68031's can go side by side (mk/rd68032.mk).
+BASEBUILD  := $(BUILD)
+MAMERUN    := rd68031
+MAMEVARS   :=
+SUN3XPORT  := 4432
+NETBSDPORT := 4462
+SUNOSPORT  := 4472
 ifneq ($(VARIANT),rd68031)
 include mk/$(VARIANT).mk
 endif
@@ -602,7 +612,7 @@ ifeq ($(VARIANT),rd68031)
 	    --doc $(CYCLES_DOC)
 else
 	@python3 tools/cycles.py table32 $(BUILD)/cycles.out $(BUILD)/cycles_sync.out \
-	    $(N) $(BUILD)/cycles32.md
+	    $(N) $(BUILD)/cycles32.md --doc $(CYCLES_DOC)
 endif
 
 # ---------------------------------------------------------------------------
@@ -941,10 +951,15 @@ virt-linux: $(VIRTBIN) $(VGUEST)/vmlinux $(VGUEST)/initramfs.cpio.gz
 # Building MAME (-j2) and the core's shared
 # object (Verilator, -j4) are heavy jobs: each runs alone (CLAUDE.md).
 # Neither target is in `make check`.
+#
+# RD68032 (VARIANT=rd68032 N=n, doc/rd68032.md): the same MAME and the same
+# reference runs; its own core in $(BUILD)/mame/vlt, its runs beside RD68031's
+# under its own name ($(MAMERUN)).
 # ---------------------------------------------------------------------------
-MAMEB       := $(BUILD)/mame
+MAMEB       := $(BASEBUILD)/mame
+MAMECORE    := $(BUILD)/mame
 MAMEBIN     := $(MAMEB)/src/sun3x
-MAMEVLT     := $(MAMEB)/vlt/rd68031_vlt.so
+MAMEVLT     := $(MAMECORE)/vlt/rd68031_vlt.so
 MAMEROMS    := $(MAMEB)/roms/sun3_80
 SUN3X_BIOS  ?= rev303
 SUN3X_TIMEOUT ?= 2400
@@ -959,8 +974,8 @@ $(MAMEBIN): sim/mame/build.sh sim/mame/sun3x.patch sim/mame/patched.lst sim/mame
 $(MAMEVLT): sim/mame/build.sh sim/mame/rd68031_vlt.h sim/mame/rd68031_vlt.cpp \
             sim/mame/rd68031_fpu.sv sim/virt/public.vlt $(RTL) \
             $(wildcard Inputs/ip/RD68884/rtl/*.sv Inputs/ip/RD68884/rtl/gen/*.sv)
-	@echo "  sun3x: building the core into $(MAMEB)/vlt (Verilator, alone)"
-	@bash sim/mame/build.sh vlt $(MAMEB) | sed 's/^/  /'
+	@echo "  sun3x: building the core into $(MAMECORE)/vlt (Verilator, alone)"
+	@$(MAMEVARS) bash sim/mame/build.sh vlt $(MAMECORE) | sed 's/^/  /'
 
 $(MAMEROMS)/sun3_80_%: Inputs/ref/PROMs/sun3_80_%.bin
 	@mkdir -p $(MAMEROMS)
@@ -981,16 +996,17 @@ sun3x-m68030: $(MAMEBIN) $(SUN3XROMS)
 	@echo "PASS: sun3x-m68030 (console in $(MAMEB)/m68030/console.out)"
 
 sun3x: $(MAMEBIN) $(MAMEVLT) $(SUN3XROMS) sun3x-m68030
-	@echo "  rd68031: the PROM on the core (about 15 minutes)"
-	@MAMEDIR=$(CURDIR)/$(MAMEB) bash sim/mame/run.sh sun3_80rd $(CURDIR)/$(MAMEB)/rd68031 4432 $(SUN3X_TIMEOUT) $(SUN3X_BIOS) \
-	    | sed 's/^/  rd68031: /'; \
-	 grep -h '^emulated time\|^rd68031:\|double bus' $(MAMEB)/rd68031/console.out.mame | sed 's/^/  /'
-	@if cmp -s $(MAMEB)/m68030/console.out $(MAMEB)/rd68031/console.out; then \
-	  echo "PASS: sun3x (the two consoles are identical: $(MAMEB)/rd68031/console.out)"; \
+	@echo "  $(MAMERUN): the PROM on the core (about 15 minutes)"
+	@RD68031_VLT=$(CURDIR)/$(MAMEVLT) MAMEDIR=$(CURDIR)/$(MAMEB) bash sim/mame/run.sh sun3_80rd \
+	    $(CURDIR)/$(MAMEB)/$(MAMERUN) $(SUN3XPORT) $(SUN3X_TIMEOUT) $(SUN3X_BIOS) \
+	    | sed 's/^/  $(MAMERUN): /'; \
+	 grep -h '^emulated time\|^rd68031:\|double bus' $(MAMEB)/$(MAMERUN)/console.out.mame | sed 's/^/  /'
+	@if cmp -s $(MAMEB)/m68030/console.out $(MAMEB)/$(MAMERUN)/console.out; then \
+	  echo "PASS: sun3x (the two consoles are identical: $(MAMEB)/$(MAMERUN)/console.out)"; \
 	else \
 	  echo "FAIL: sun3x (the consoles differ)"; \
 	  diff <(tr -d '\r\000' < $(MAMEB)/m68030/console.out) \
-	       <(tr -d '\r\000' < $(MAMEB)/rd68031/console.out) | head -30; exit 1; \
+	       <(tr -d '\r\000' < $(MAMEB)/$(MAMERUN)/console.out) | head -30; exit 1; \
 	fi
 
 # ---------------------------------------------------------------------------
@@ -1009,8 +1025,10 @@ sun3x: $(MAMEBIN) $(MAMEVLT) $(SUN3XROMS) sun3x-m68030
 # Not in `make check`. MAME's runs are light; its and the core's builds are
 # the heavy jobs above.
 # ---------------------------------------------------------------------------
-NETBSDB        := $(BUILD)/netbsd
-NETBSD_TIMEOUT ?= 21600
+NETBSDB        := $(BASEBUILD)/netbsd
+# The session takes RD68031 about 7.5 hours of wall time (M14: 26,921 s), and
+# RD68032 longer, its core simulated N clocks a bus clock: a day's limit.
+NETBSD_TIMEOUT ?= 86400
 
 $(NETBSDB)/netbsd.hd: Inputs/sw/MANIFEST-netbsd sim/mame/netbsd.sh sim/mame/mkdisk.py \
                       sim/mame/netbsd-install.cmds $(MAMEBIN) $(SUN3XROMS)
@@ -1029,14 +1047,15 @@ netbsd-sun3x-m68030: $(NETBSDB)/netbsd.hd sim/mame/netbsd-boot.cmds
 	@echo "PASS: netbsd-sun3x-m68030 (console in $(NETBSDB)/m68030/console.out)"
 
 netbsd-sun3x: netbsd-sun3x-m68030 $(MAMEVLT)
-	@echo "  rd68031: NetBSD on the core (hours)"
-	@MAMEDIR=$(CURDIR)/$(MAMEB) bash sim/mame/netbsd.sh boot sun3_80rd $(CURDIR)/$(NETBSDB) \
-	    $(CURDIR)/$(NETBSDB)/rd68031 4462 $(NETBSD_TIMEOUT) | sed 's/^/  rd68031: /'
-	@grep -h '^rd68031:\|double bus' $(NETBSDB)/rd68031/console.out.mame | sed 's/^/  /'
+	@echo "  $(MAMERUN): NetBSD on the core (hours)"
+	@RD68031_VLT=$(CURDIR)/$(MAMEVLT) MAMEDIR=$(CURDIR)/$(MAMEB) bash sim/mame/netbsd.sh boot sun3_80rd \
+	    $(CURDIR)/$(NETBSDB) $(CURDIR)/$(NETBSDB)/$(MAMERUN) $(NETBSDPORT) $(NETBSD_TIMEOUT) \
+	    | sed 's/^/  $(MAMERUN): /'
+	@grep -h '^emulated time\|^rd68031:\|double bus' $(NETBSDB)/$(MAMERUN)/console.out.mame | sed 's/^/  /'
 	@set -o pipefail; if python3 -I sim/mame/answers.py 'rd68031# ' $(NETBSDB)/m68030/console.out \
-	      $(NETBSDB)/rd68031/console.out | sed 's/^/  /'; then \
-	  echo "PASS: netbsd-sun3x (every command answered as on the m68030: $(NETBSDB)/rd68031/console.out)"; \
-	else echo "FAIL: netbsd-sun3x ($(NETBSDB)/rd68031/console.out)"; exit 1; fi
+	      $(NETBSDB)/$(MAMERUN)/console.out | sed 's/^/  /'; then \
+	  echo "PASS: netbsd-sun3x (every command answered as on the m68030: $(NETBSDB)/$(MAMERUN)/console.out)"; \
+	else echo "FAIL: netbsd-sun3x ($(NETBSDB)/$(MAMERUN)/console.out)"; exit 1; fi
 
 # ---------------------------------------------------------------------------
 # SunOS 4.1.1 on MAME's Sun-3/80 (M14 phase B; doc/oracles.md, "MAME")
@@ -1057,7 +1076,7 @@ netbsd-sun3x: netbsd-sun3x-m68030 $(MAMEVLT)
 # Not in `make check`. MAME's runs are light; its and the core's builds are
 # the heavy jobs above.
 # ---------------------------------------------------------------------------
-SUNOSB        := $(BUILD)/sunos
+SUNOSB        := $(BASEBUILD)/sunos
 SUNOS_TIMEOUT ?= 43200
 
 $(SUNOSB)/sunos.hd: Inputs/sw/MANIFEST-sunos sim/mame/sunos.sh sim/mame/mktape.py sim/mame/mkdisk.py \
@@ -1078,14 +1097,15 @@ sunos-sun3x-m68030: $(SUNOSB)/sunos.hd sim/mame/sunos-boot.cmds
 	@echo "PASS: sunos-sun3x-m68030 (console in $(SUNOSB)/m68030/console.out)"
 
 sunos-sun3x: sunos-sun3x-m68030 $(MAMEVLT)
-	@echo "  rd68031: SunOS on the core (hours)"
-	@MAMEDIR=$(CURDIR)/$(MAMEB) bash sim/mame/sunos.sh boot sun3_80rd $(CURDIR)/$(SUNOSB) \
-	    $(CURDIR)/$(SUNOSB)/rd68031 4472 $(SUNOS_TIMEOUT) | sed 's/^/  rd68031: /'
-	@grep -h '^rd68031:\|double bus' $(SUNOSB)/rd68031/console.out.mame | sed 's/^/  /'
+	@echo "  $(MAMERUN): SunOS on the core (hours)"
+	@RD68031_VLT=$(CURDIR)/$(MAMEVLT) MAMEDIR=$(CURDIR)/$(MAMEB) bash sim/mame/sunos.sh boot sun3_80rd \
+	    $(CURDIR)/$(SUNOSB) $(CURDIR)/$(SUNOSB)/$(MAMERUN) $(SUNOSPORT) $(SUNOS_TIMEOUT) \
+	    | sed 's/^/  $(MAMERUN): /'
+	@grep -h '^emulated time\|^rd68031:\|double bus' $(SUNOSB)/$(MAMERUN)/console.out.mame | sed 's/^/  /'
 	@set -o pipefail; if python3 -I sim/mame/answers.py 'rd68031# ' $(SUNOSB)/m68030/console.out \
-	      $(SUNOSB)/rd68031/console.out | sed 's/^/  /'; then \
-	  echo "PASS: sunos-sun3x (every command answered as on the m68030: $(SUNOSB)/rd68031/console.out)"; \
-	else echo "FAIL: sunos-sun3x ($(SUNOSB)/rd68031/console.out)"; exit 1; fi
+	      $(SUNOSB)/$(MAMERUN)/console.out | sed 's/^/  /'; then \
+	  echo "PASS: sunos-sun3x (every command answered as on the m68030: $(SUNOSB)/$(MAMERUN)/console.out)"; \
+	else echo "FAIL: sunos-sun3x ($(SUNOSB)/$(MAMERUN)/console.out)"; exit 1; fi
 
 # ---------------------------------------------------------------------------
 # AC timing, against the MC68030EC data sheet

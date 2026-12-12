@@ -8,7 +8,9 @@
     python3 tools/cycles.py gen   > build/cycles.vec
     python3 tools/cycles.py check build/cycles.out build/cycles_sync.out \
                                   [--doc doc/timing-divergences.md]
-    python3 tools/cycles.py table32 cycles.out cycles_sync.out N cycles32.md
+    python3 tools/cycles.py table32 cycles.out cycles_sync.out N cycles32.md \
+                                    [--doc doc/rd68032-timing-divergences.md]
+    python3 tools/cycles.py freeze32 cycles.out cycles_sync.out N
 
 `gen` writes one row per instruction for sim/tb/core_cycles_tb.sv. The testbench
 runs each row's program -- a fixed prologue, the row's setup, the instruction,
@@ -33,8 +35,13 @@ change someone has to look at and then write down. It also regenerates the
 table in doc/timing-divergences.md between its markers when --doc is given.
 
 `table32` is RD68032's (doc/rd68032.md): each row in bus clocks and in core
-clocks, beside RD68031's frozen counts and UM 11, as a Markdown table. Its own
-counts are not frozen yet, so it compares nothing.
+clocks, beside RD68031's frozen counts and UM 11, as a Markdown table. Since X7
+its counts are frozen too, per N, in tools/cycles32.py, and every row is a
+regression check as RD68031's are; a row slower than RD68031's on the bus fails
+as well. With --doc it regenerates the table of
+doc/rd68032-timing-divergences.md, every N side by side, from the frozen
+counts. `freeze32` writes one N's measured counts into tools/cycles32.py, for a
+change someone has looked at.
 
 UM is the arbiter for the manual's numbers. Each row's CC is the
 instruction-cache-case total of UM 11.6: the instruction's own entry plus,
@@ -527,14 +534,27 @@ def loadc(path):
     return got
 
 
-def table32(path, path_sync, n, out):
+def frozen32():
+    """RD68032's frozen counts, tools/cycles32.py: {N: {tag: (bus DSACK, bus
+    STERM, core DSACK, core STERM)}}, warm."""
+    import os
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import cycles32
+    except ImportError:
+        return {}
+    return cycles32.FROZEN32
+
+
+def table32(path, path_sync, n, out, doc=None):
     """RD68032 (doc/rd68032.md): each row in bus clocks and in core clocks,
     warm, on both buses, beside RD68031's frozen counts and UM 11. Written as a
-    Markdown table to `out`, with the totals over UM 11's mix on stdout. The
-    variant's counts are not frozen yet (X7), so this compares nothing; it
-    fails only when a row has no measurement."""
+    Markdown table to `out`, with the totals over UM 11's mix on stdout. Each
+    row is checked against its frozen counts for this N (tools/cycles32.py),
+    and against RD68031's: no row may take more bus clocks than RD68031's."""
     got, got_s = load(path), load(path_sync)
     gc, gc_s = loadc(path), loadc(path_sync)
+    fz = frozen32().get(int(n), {})
     bad = 0
     lines = [f'| Instruction | UM 11 CC | RD68031 STERM / DSACK '
              f'| N={n} STERM bus / core | N={n} DSACK bus / core |',
@@ -547,6 +567,20 @@ def table32(path, path_sync, n, out):
             bad += 1
             continue
         b, bs, c, cs = got[tag][0], got_s[tag][0], gc[tag][0], gc_s[tag][0]
+        if tag not in fz:
+            print(f'  NEW:  {name}: N={n} {b} / {bs} bus clocks, {c} / {cs} core '
+                  f'(DSACK / STERM) -- freeze it: tools/cycles.py freeze32')
+            bad += 1
+        elif fz[tag] != (b, bs, c, cs):
+            print(f'  FAIL: {name}: N={n} {b} / {bs} bus clocks, {c} / {cs} core '
+                  f'(DSACK / STERM), was {fz[tag][0]} / {fz[tag][1]}, '
+                  f'{fz[tag][2]} / {fz[tag][3]}')
+            bad += 1
+        for what, have, r31 in (('DSACK', b, ours), ('STERM', bs, ours_s)):
+            if r31 is not None and have > r31:
+                print(f'  FAIL: {name}: N={n} {have} bus clocks on {what}, '
+                      f'slower than RD68031\'s {r31}')
+                bad += 1
         num = lambda v: '--' if v is None else str(v)
         lines.append(f'| `{name}` | {num(cc)} | {num(ours_s)} / {num(ours)} '
                      f'| {bs} / {cs} | {b} / {c} |')
@@ -561,11 +595,88 @@ def table32(path, path_sync, n, out):
           f'{tot[0]}; RD68031 {tot[1]} STERM, {tot[2]} DSACK; N={n} '
           f'{tot[3]} STERM bus clocks ({tot[4]} core), {tot[5]} DSACK bus '
           f'clocks ({tot[6]} core); table in {out}')
+    if doc:
+        splice32(doc)
     if bad:
         print('FAIL: cycles')
         return 1
     print('PASS: cycles')
     return 0
+
+
+def freeze32(path, path_sync, n):
+    """Write one N's measured counts into tools/cycles32.py, keeping the
+    other N's."""
+    import os
+    got, got_s = load(path), load(path_sync)
+    gc, gc_s = loadc(path), loadc(path_sync)
+    allf = dict(frozen32())
+    rows = {}
+    for k in range(len(ROWS)):
+        tag = 'r%d' % k
+        if all(tag in g for g in (got, got_s, gc, gc_s)):
+            rows[tag] = (got[tag][0], got_s[tag][0], gc[tag][0], gc_s[tag][0])
+    allf[int(n)] = rows
+    dst = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cycles32.py')
+    with open(dst, 'w') as fh:
+        fh.write(CYCLES32_HEAD)
+        fh.write('FROZEN32 = {\n')
+        for nn in sorted(allf):
+            fh.write('    %d: {\n' % nn)
+            for k in range(len(ROWS)):
+                tag = 'r%d' % k
+                if tag in allf[nn]:
+                    fh.write('        %r: %r,  # %s\n' % (tag, allf[nn][tag], ROWS[k][0]))
+            fh.write('    },\n')
+        fh.write('}\n')
+    print(f'  froze {len(rows)} rows for N={n} in {dst}')
+    return 0
+
+
+CYCLES32_HEAD = '''# SPDX-License-Identifier: CERN-OHL-S-2.0
+# Copyright 2026 Romain Dolbeau
+# Source location: https://github.com/MelkhiorVintageComputing/RD68031
+
+# RD68032's instruction clock counts (doc/rd68032.md, X7), frozen per N: for
+# each row of tools/cycles.py, by position, the warm count in bus clocks on the
+# DSACK bus and on the STERM bus, then in core clocks on the same two. Written
+# by `tools/cycles.py freeze32`; `make VARIANT=rd68032 N=n cycles` holds the
+# design to them. doc/rd68032-timing-divergences.md is generated from them.
+
+'''
+
+
+def splice32(doc):
+    """The table of doc/rd68032-timing-divergences.md, every frozen N side by
+    side, from the frozen counts alone (so it does not depend on which N was
+    just measured)."""
+    fz = frozen32()
+    ns = sorted(fz)
+    num = lambda v: '--' if v is None else str(v)
+    head = '| Instruction | UM 11 CC | RD68031 |'
+    rule = '|---|---:|---:|'
+    for n in ns:
+        head += f' N={n} bus | N={n} core |'
+        rule += '---:|---:|'
+    lines = [head, rule]
+    for k, (name, pre, ins, cc, how, ncc, ours, ours_s) in enumerate(ROWS):
+        tag = 'r%d' % k
+        row = f'| `{name}` | {num(cc)} | {num(ours_s)} / {num(ours)} |'
+        for n in ns:
+            if tag in fz[n]:
+                b, bs, c, cs = fz[n][tag]
+                row += f' {bs} / {b} | {cs} / {c} |'
+            else:
+                row += ' -- | -- |'
+        lines.append(row)
+    table = '\n'.join(lines)
+    text = open(doc).read()
+    if BEGIN not in text:
+        raise SystemExit(f'{doc} has no {BEGIN!r} marker')
+    a = text.index(BEGIN) + len(BEGIN)
+    b = text.index(END)
+    text = text[:a] + '\n' + table + '\n' + text[b:]
+    open(doc, 'w').write(text)
 
 
 BEGIN = '<!-- cycles:begin -- generated by tools/cycles.py; do not edit -->'
@@ -607,7 +718,10 @@ def main():
         doc = sys.argv[5] if len(sys.argv) >= 6 and sys.argv[4] == '--doc' else None
         return check(sys.argv[2], sys.argv[3], doc)
     if len(sys.argv) >= 6 and sys.argv[1] == 'table32':
-        return table32(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
+        doc = sys.argv[7] if len(sys.argv) >= 8 and sys.argv[6] == '--doc' else None
+        return table32(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], doc)
+    if len(sys.argv) >= 5 and sys.argv[1] == 'freeze32':
+        return freeze32(sys.argv[2], sys.argv[3], sys.argv[4])
     sys.exit(__doc__)
 
 

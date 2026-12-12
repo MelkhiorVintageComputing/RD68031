@@ -34,6 +34,16 @@
 // Each half clock: the agent's registered state moves on the PRE-edge pins,
 // the edge is evaluated, then the agent's combinational outputs are
 // recomputed from the new pins and evaluated again (as in cpu_rtl.cpp).
+//
+// RD68032 (-DRD68032 -DRD_N=N; doc/rd68032.md, X7): the same model with
+// rd68032_top inside, and clk_core N times the bus clock `clk`. The model steps
+// one core half period at a time, the two clocks generated as rd-virt's
+// (sim/virt/cpu_rtl.cpp) and the testbenches' are: clk_core starts high, the bus
+// clock toggles on every Nth core half period, each bus edge a rising core
+// edge. A clock() is still one bus clock -- MAME's clock for the device is the
+// board's -- and so N core clocks: the agent acts on bus edges only, a boundary
+// is sampled after each falling core edge, and clock() returns how many there
+// were. clocks() counts bus clocks.
 
 #include "rd68031_vlt.h"
 
@@ -58,6 +68,9 @@ class Agent : public rd68031_vlt {
   explicit Agent(rd68031_vlt_bus *b) : bus(b) {
     top = new Vtop{&ctx};
     top->clk = 0;
+#ifdef RD68032
+    top->clk_core = 1;
+#endif
     top->rst_n = 0;
     top->d_i = 0;
     top->dsack_n_i = 3;
@@ -106,16 +119,34 @@ class Agent : public rd68031_vlt {
     if (tracing) note('I', unsigned(level), 0, 0);
   }
 
-  bool clock() override {
+  int clock() override {
+#ifdef RD68032
+    // N core clocks, falling core edge then rising: the bus clock's falling
+    // edge is the rising core edge after N/2 of them, its rising edge the last.
+    int nb = 0;
+    for (int i = 0; i < RD_N; i++) {
+      core_half();
+      bool b = SEQ(retire) && SEQ(at_decode) && !SEQ(fault_now);
+      core_half();
+      if (b) {
+        nb++;
+        if (tracing) traced_boundary();
+      }
+    }
+#else
     half(false);
     bool b = SEQ(retire) && SEQ(at_decode) && !SEQ(fault_now);
     half(true);
+    int nb = b ? 1 : 0;
+#endif
     if (bool(top->reset_n_oe) != reset_out) {
       reset_out = top->reset_n_oe;
       bus->reset_out(reset_out);
     }
     if (tracing) {
-      if (b) note('B', IFU(pc_d), SEQ(sr_q), (SEQ(sr_q) & 0x2000) ? SEQ(isp_q) : SEQ(usp_q));
+#ifndef RD68032
+      if (b) traced_boundary();
+#endif
       if (!fired && !on_pc && SEQ(dbf_q)) {
         fired = true;
         fprintf(stderr, "rd68031: trace: double bus fault at clock %llu, PC %08x\n",
@@ -135,7 +166,7 @@ class Agent : public rd68031_vlt {
                 (unsigned long long)nclk);
       }
     }
-    return b;
+    return nb;
   }
 
   bool stopped() const override { return SEQ(stopped_q) && !active; }
@@ -173,6 +204,10 @@ class Agent : public rd68031_vlt {
   uint64_t nclk = 0;
   unsigned waits = 0;
   bool reset_out = false;  // the RESET pin as last reported
+
+  void traced_boundary() {
+    note('B', IFU(pc_d), SEQ(sr_q), (SEQ(sr_q) & 0x2000) ? SEQ(isp_q) : SEQ(usp_q));
+  }
 
   // The trace ring (RD68031_TRACE).
   struct Ev { uint64_t clk; char k; uint32_t a, b, c; };
@@ -299,6 +334,7 @@ class Agent : public rd68031_vlt {
     return chg;
   }
 
+#ifndef RD68032
   void half(bool rising) {
     if (rising) pre_posedge();
     top->clk = rising;
@@ -307,6 +343,27 @@ class Agent : public rd68031_vlt {
     ipl_chg = false;
     if (rising) nclk++;
   }
+#else
+  // One core half period. kph counts them; the bus clock toggles on every
+  // RD_N-th, which is a rising core edge, and the agent acts only there.
+  unsigned kph = 0;
+  void core_half() {
+    kph++;
+    bool bus_edge = (kph % RD_N) == 0;
+    bool rising = bus_edge && !top->clk;
+    if (rising) pre_posedge();
+    top->clk_core = !top->clk_core;
+    if (bus_edge) top->clk = !top->clk;
+    top->eval();
+    if (comb() || ipl_chg) top->eval();
+    ipl_chg = false;
+    if (rising) nclk++;
+  }
+  // To the next bus edge of that kind.
+  void half(bool rising) {
+    do core_half(); while (bool(top->clk) != rising || (kph % RD_N) != 0);
+  }
+#endif
 };
 
 }  // namespace

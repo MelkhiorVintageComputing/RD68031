@@ -55,8 +55,11 @@ VTBS := core_rawhit_x32_tb
 endif
 
 # `make cycles` writes RD68032's table (bus and core clocks beside RD68031's
-# frozen counts and UM 11) to $(BUILD)/cycles32.md, and leaves RD68031's
-# document alone -- tools/cycles.py table32.
+# frozen counts and UM 11) to $(BUILD)/cycles32.md, holds each row to its count
+# frozen for this N in tools/cycles32.py (X7), and regenerates the table of
+# RD68032's own document from the frozen counts -- tools/cycles.py table32.
+# RD68031's document is left alone.
+CYCLES_DOC := doc/rd68032-timing-divergences.md
 
 # `make impl`: the two clocks, the core's period in ns (X4's target: 20, a 50 MHz
 # core on a 25 MHz bus at N=2). scripts/rd68032.xdc.
@@ -69,3 +72,13 @@ QUARTUSARGS := scripts/rd68032.sdc $(N) $(PERIOD_CORE)
 # a 20 MHz bus, and the MC68030EC's 20 MHz column for its pins: the grade X6
 # gates at (doc/rd68032.md). BUS_PERIOD=40 is the 25 MHz one, reported.
 BUS_PERIOD ?= 50
+
+# MAME's Sun-3/80 (X7): the same MAME, ROMs, disks and m68030 runs as RD68031's
+# (BASEBUILD); this core's shared object in $(BUILD)/mame, built from this file
+# list, and its runs named for it, on ports of their own, so that each N and
+# RD68031 can run side by side.
+MAMERUN    := $(notdir $(BUILD))
+MAMEVARS   := RD_N=$(N) RTL_FILES="$(RTL)"
+SUN3XPORT  := 45$(N)2
+NETBSDPORT := 45$(N)6
+SUNOSPORT  := 45$(N)7

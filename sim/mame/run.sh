@@ -14,14 +14,16 @@
 # to DIR/console.out, MAME's output to DIR/console.out.mame, the arrival times
 # to DIR/console.out.times. Environment: MAMEDIR (build/mame), CMDS (the
 # command file, sim/mame/monitor.cmds), PROMPT (the default prompt, the
-# monitor's), MAMEARGS (more of MAME's options: disks, tapes).
+# monitor's), MAMEARGS (more of MAME's options: disks, tapes), RD68031_VLT (the
+# core's shared object, MAMEDIR/vlt/rd68031_vlt.so; RD68032's is in its own
+# build directory, doc/rd68032.md).
 set -u
 R=$(cd "$(dirname "$0")/../.." && pwd)
 M=$1; D=$2; PORT=$3; TMO=$4; BIOS=${5:-rev303}
 MAMEDIR=${MAMEDIR:-$R/build/mame}
 CMDS=${CMDS:-$R/sim/mame/monitor.cmds}
 rm -rf "$D"; mkdir -p "$D"; cd "$D" || exit 1
-export RD68031_VLT=$MAMEDIR/vlt/rd68031_vlt.so
+export RD68031_VLT=${RD68031_VLT:-$MAMEDIR/vlt/rd68031_vlt.so}
 python3 "$R/sim/mame/drive.py" --port "$PORT" --timeout "$TMO" --prompt "${PROMPT:-[>?] *}" \
   --log console.out --cmds "$CMDS" -- \
   "$MAMEDIR/src/sun3x" "$M" -bios "$BIOS" -rompath "$MAMEDIR/roms" \

@@ -386,6 +386,13 @@ always @(posedge r32_phase_err) begin
   fails = fails + 1;
   $display("  FAIL: RD68032 phase_err: a bus half period was not N/2 core clocks");
 end
+// X7: the pins move on bus edges only (rd68032_pinedge.svh).
+logic [127:0] r32_pins;
+assign r32_pins = {fc_o, fc_oe, a_o, a_oe, d_o, d_oe, siz_o, siz_oe, ecs_n_o, ocs_n_o,
+                          rw_o, rw_oe, rmc_n_o, rmc_oe, as_n_o, as_oe, ds_n_o, ds_oe,
+                          dben_n_o, dben_oe, ciout_n_o, ciout_oe, cbreq_n_o, cbreq_oe,
+                          bg_n_o, reset_n_o, reset_n_oe, refill_n_o, status_n_o};
+`include "rd68032_pinedge.svh"
 `endif
 int unsigned checks;
 

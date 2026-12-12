@@ -197,8 +197,8 @@ void rd68031_device::execute_run()
 		} else {
 			m_stop_clocks = 0;
 		}
-		if (m_vlt->clock()) {
-			m_boundaries++;
+		if (int n = m_vlt->clock()) {
+			m_boundaries += n;
 			if (m_watching)
 				m_last_pc = m_vlt->pc();
 			if (debugger_enabled())

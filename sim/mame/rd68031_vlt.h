@@ -12,7 +12,9 @@
 
 #include <cstdint>
 
-#define RD68031_VLT_ABI 2
+// 3: clock() returns the number of instruction boundaries, for RD68032 (X7),
+// whose core can end more than one instruction in a bus clock.
+#define RD68031_VLT_ABI 3
 
 // What the bus agent asks of the machine. Addresses are physical, as on the
 // pins; a read or write is of the bytes `mask` selects in the aligned long word
@@ -44,13 +46,15 @@ struct rd68031_vlt_regs {
 struct rd68031_vlt {
   virtual ~rd68031_vlt() {}
   // rst_n (the power-on initialisation, doc/pinout.md) low for `clocks` clocks,
-  // then high.
+  // then high. Every clock here is the bus clock, MAME's clock for the device.
   virtual void power_on(int clocks) = 0;
   virtual void set_ipl(int level) = 0;
-  // One clock: the falling edge, then the rising edge. True when an
-  // instruction boundary passed in it (the end of an instruction, or of the
-  // exception processing that starts at a boundary).
-  virtual bool clock() = 0;
+  // One clock: the falling edge, then the rising edge. The number of
+  // instruction boundaries that passed in it (the end of an instruction, or of
+  // the exception processing that starts at a boundary): 0 or 1 for RD68031;
+  // for RD68032 (doc/rd68032.md) a clock is one bus clock, N core clocks, and
+  // up to N boundaries.
+  virtual int clock() = 0;
   // STOP holds the processor and no bus cycle is in flight.
   virtual bool stopped() const = 0;
   // A double bus fault halted the processor.

@@ -236,7 +236,11 @@ make VARIANT=rd68032 fpga               # in context, the MMCM, the pins against
                                         # MC68030's 20 MHz grade (BUS_PERIOD=50 ns)
 make VARIANT=rd68032 fpga-quartus       # ... Cyclone V, or MAX 10 (AFAMILY=, APART=)
 make VARIANT=rd68032 fpga-sim           # the FPGA wrapper simulated, against core_pins_tb
-make VARIANT=rd68032 cycles             # its own table: build/rd68032-n<N>/cycles32.md
+make VARIANT=rd68032 N=2 sun3x          # MAME's Sun-3/80 on RD68032 (its own core build,
+                                        # its runs beside RD68031's); also netbsd-sun3x,
+                                        # sunos-sun3x
+make VARIANT=rd68032 cycles             # its own table, frozen per N (tools/cycles32.py),
+                                        # in doc/rd68032-timing-divergences.md
 python3 tools/fork_diff.py              # RD68031 changes the forks lack
 ```
 

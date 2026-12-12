@@ -24,6 +24,10 @@
 # Verilator build is -j4 at most.
 #
 # Knobs: JOBS (2 for mame, 4 for vlt), ICACHE_ENTRIES, DCACHE_ENTRIES (64).
+# RD68032 (doc/rd68032.md, X7): `make VARIANT=rd68032 N=n` sets RD_N and
+# RTL_FILES, the variant's file list, for `vlt`; the model is the same
+# rd68031_fpu with rd68032_top inside, built into the variant's own OUT. MAME
+# itself is the same for both.
 # The core is built with its coprocessor interface (COPROCESSOR=1) and RD68884
 # (Inputs/ip/RD68884) as its MC68881, in one model (sim/mame/rd68031_fpu.sv);
 # the reference m68030 keeps MAME's own FPU, also a 68881 (sun3_80ref).
@@ -103,14 +107,33 @@ vlt)
   for m in sync cu_decode biu regfile seq top; do
     FPU="$FPU $F/rd68884_$m.sv"
   done
-  rm -f "$OUT/vlt/rd68031_vlt.so"
   # public.vlt is rd-virt's: the registers and the boundary signals.
-  verilator --cc --exe --build --build-jobs "$JOBS" --threads 1 -O3 \
+  PUBLIC=$R/sim/virt/public.vlt
+  VLTS="$R/rtl/rd68031.vlt"
+  VDEFS=""
+  if [ -n "${RD_N:-}" ]; then
+    RTL=$(for f in $RTL_FILES; do echo "$R/$f"; done)
+    # Each module RD68032 has forked is named for it in public.vlt.
+    mkdir -p "$OUT"
+    SED=""
+    for f in $RTL_FILES; do
+      case $f in rtl/rd68032/rd68032_*.sv)
+        m=$(basename "$f" .sv); SED="$SED -e s/\"rd68031_${m#rd68032_}\"/\"$m\"/";;
+      esac
+    done
+    sed $SED "$PUBLIC" > "$OUT/public.vlt"
+    PUBLIC=$OUT/public.vlt
+    VLTS="$VLTS $R/rtl/rd68032/rd68032.vlt"
+    VDEFS="+define+RD_VARIANT_32 +define+RD_N=$RD_N"
+    CDEFS="-DRD68032 -DRD_N=$RD_N"
+  fi
+  rm -f "$OUT/vlt/rd68031_vlt.so"
+  verilator --cc --exe --build --build-jobs "$JOBS" --threads 1 -O3 $VDEFS \
     -Wno-fatal -Wno-lint -Wno-style --top-module rd68031_fpu \
     -GICACHE_ENTRIES="${ICACHE_ENTRIES:-64}" -GDCACHE_ENTRIES="${DCACHE_ENTRIES:-64}" \
     --output-split 20000 --output-split-cfuncs 500 --Mdir "$OUT/vlt" -o rd68031_vlt.so \
-    -CFLAGS "-O3 -fPIC -std=c++17 -I$HERE" -LDFLAGS "-shared -fPIC" \
-    "$R/rtl/rd68031.vlt" "$F/rd68884.vlt" "$R/sim/virt/public.vlt" $RTL $FPU \
+    -CFLAGS "-O3 -fPIC -std=c++17 -I$HERE ${CDEFS:-}" -LDFLAGS "-shared -fPIC" \
+    $VLTS "$F/rd68884.vlt" "$PUBLIC" $RTL $FPU \
     "$HERE/rd68031_fpu.sv" "$HERE/rd68031_vlt.cpp" \
     > "$OUT/vlt.log" 2>&1 \
     || { grep -E "%Error|error:" "$OUT/vlt.log" | head -20; exit 1; }
